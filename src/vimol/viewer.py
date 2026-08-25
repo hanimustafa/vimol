@@ -29,6 +29,7 @@ from . import elements
 from . import templates
 from . import periodic_table
 from . import select as atom_selection
+from . import cistrans
 from . import theme
 from . import file_browser
 from .parsers import load_all
@@ -134,6 +135,24 @@ class _FullRMSDColumn:
     def header(self) -> str:
         return f"∀RMSD#{self.full_id}"
 
+
+@dataclass
+class _ClassifyColumn:
+    """One persistent cis/trans classification, one string per entry.
+
+    Unlike an RMSD column this has no reference frame to fit against --
+    each entry's string is an intrinsic property of its own geometry -- so
+    there is nothing to key a second column on. ``C`` always recomputes
+    this same column in place; a fresh id only appears if the column was
+    removed and ``C`` pressed again.
+    """
+    classify_id: int
+    values: List[Optional[str]]
+
+    @property
+    def header(self) -> str:
+        return f"CT#{self.classify_id}"
+
 # Structure-list strip layout (design §4.1) -- colors live in theme.py now.
 # Strip rows spent on chrome rather than entries: the header above, and the
 # separator plus footer lines below. _list_capacity() derives what fits from
@@ -217,6 +236,9 @@ _HELP_TAIL = [
     _help_note("Shift+S / click select · Backbone, Heavy atoms, Ring system"),
     _help_note("option-click atom · additive manual subset selection"),
     _help_note("RMSD#N column: hover for spec · click to arm · R recalculates"),
+    _help_row(_kv("C", "cis/trans backbone → CT#N")),
+    _help_note("CT#N column: ω(Cα-C-N-Cα) < 90° = cis · click × to drop"),
+    _help_note("collapsed row: Boltzmann % by energy (Hartree) if every frame has one"),
     _help_row(_kv("q / Esc", "quit")),
 ]
 
@@ -226,7 +248,7 @@ def _help_lines(editable: bool):
 
 # Keys the driver always claims. 'a' is here in both modes but means different
 # things: autospin when read-only, append when editable (see _driver_key).
-_BASE_DRIVER_KEYS = {"q", "escape", "a", "A", "?", "d", "g", "t", "n", "p", "m", "r", "R", "S", "\x03", "\x14",
+_BASE_DRIVER_KEYS = {"q", "escape", "a", "A", "?", "d", "g", "t", "n", "p", "m", "r", "R", "S", "C", "\x03", "\x14",
                       "alt+up", "alt+down"}
 # Extra keys claimed only when editing is enabled.
 _EDIT_DRIVER_KEYS = {"s", "u", "o", "x", "c"}
@@ -553,12 +575,17 @@ class Viewer:
         self._active_subset_id: Optional[int] = None
         self._subset_hover_tip = ""
         self._full_rmsd_hover_tip = ""
+        self._classify_columns: List[_ClassifyColumn] = []
+        self._next_classify_id = 1
+        self._classify_hover_tip = ""
         self._measure_w = 0
         self._measure_header_spans: List[Tuple[int, int, int, int]] = []
         self._subset_header_spans: List[Tuple[int, int, int, int]] = []
         self._subset_remove_spans: List[Tuple[int, int, int, int]] = []
         self._full_rmsd_header_spans: List[Tuple[int, int, int, int]] = []
         self._full_rmsd_remove_spans: List[Tuple[int, int, int, int]] = []
+        self._classify_header_spans: List[Tuple[int, int, int, int]] = []
+        self._classify_remove_spans: List[Tuple[int, int, int, int]] = []
         self._measure_layout_sources: List[Tuple[str, int]] = []
         # (key, layout) memo for _measure_layout -- it's recomputed every
         # _update_geometry tick (see there) plus once per _draw_list, and
@@ -937,8 +964,15 @@ class Viewer:
         # len() as well as the revision: the revision covers append/remove and
         # label/path reassignment, and the length is a free second line of
         # defence against anything that reaches into ``entries`` directly.
+        # The classify column's values are in here too (design: Boltzmann
+        # distribution) -- a collapsed group with a Boltzmann breakdown
+        # grows a "boltz" detail row per surviving class (see below), so
+        # the row COUNT itself now depends on classification, not just on
+        # entries/collapse state the way it used to.
         cache_key = (self.structures.structure_revision, len(self.structures),
-                     self.structures.overlay, frozenset(self._collapsed_groups))
+                     self.structures.overlay, frozenset(self._collapsed_groups),
+                     tuple((c.classify_id, tuple(c.values))
+                          for c in self._classify_columns))
         if self._list_rows_cache is not None and self._list_rows_cache[0] == cache_key:
             return self._list_rows_cache[1]
         rows: List[Tuple[str, Optional[int], str]] = []
@@ -955,6 +989,17 @@ class Viewer:
             key = self._list_group_key(k)
             if key[0] == "path":
                 path_groups.add(key)
+        # Precomputed once (not per group below): the classify column's raw
+        # per-entry values, dash-filled the same way _measure_layout does.
+        # None when there is no classify column, so a collapsed group never
+        # even checks for a breakdown -- the common case stays exactly the
+        # single-row summary it always was.
+        classify_cells: Optional[List[str]] = None
+        if self._classify_columns:
+            values = list(self._classify_columns[0].values[:n])
+            if len(values) < n:
+                values.extend([None] * (n - len(values)))
+            classify_cells = [v if v is not None else "—" for v in values]
         i = 0
         while i < n:
             key = self._list_group_key(i)
@@ -971,6 +1016,12 @@ class Viewer:
                     i, True, path_names)))
                 if key in self._collapsed_groups:
                     rows.append(("collapsed", i, f"{j - i} frames"))
+                    if classify_cells is not None:
+                        breakdown = self._classify_group_breakdown(
+                            classify_cells, i, j)
+                        if breakdown is not None:
+                            rows.extend(("boltz", i, f"{cls} {pct:.1f}%")
+                                       for cls, pct in breakdown)
                 else:
                     rows.extend(("struct", m, f"frame {m - i + 1}")
                                 for m in range(i, j))
@@ -1046,11 +1097,28 @@ class Viewer:
         self._list_focused = True
         self._msg = f"{self._list_group_name(first, True)}: {state}"
 
-    @staticmethod
-    def _list_collapsed_measure_cells(layout, first: int, end: int) -> List[str]:
-        """Local minimum cell for every column across ``[first, end)``."""
+    def _list_boltz_row_cells(self, layout, text: str) -> List[str]:
+        """Per-column cells for one ``"boltz"`` detail row: blank in every
+        column except the classify one, which gets *text* (one "cls
+        XX.X%" entry -- see ``_list_display_rows``)."""
+        cells = []
+        for k in range(len(layout)):
+            is_classify = (k < len(self._measure_layout_sources)
+                          and self._measure_layout_sources[k][0] == "classify")
+            cells.append(text if is_classify else "")
+        return cells
+
+    def _list_collapsed_measure_cells(self, layout, first: int, end: int) -> List[str]:
+        """Local minimum cell for every numeric column across ``[first,
+        end)``. For a non-numeric column (only CT#N classification exists
+        today): ``Boltz%`` when the group has a Boltzmann breakdown -- the
+        actual per-class percentages are drawn as separate ``"boltz"`` rows
+        right below this one (see ``_list_display_rows``), not crammed into
+        this single cell -- else the plain modal (most common) string.
+        Needs ``self`` (not just ``layout``) to reach entry energies for
+        the Boltzmann case; ``layout``'s cells alone aren't enough."""
         result = []
-        for _header, _width, cells, _removable in layout:
+        for k, (_header, _width, cells, _removable) in enumerate(layout):
             candidates = []
             for cell in cells[first:end]:
                 bare = cell.rstrip("↑↓")
@@ -1060,12 +1128,67 @@ class Viewer:
                     continue
                 if math.isfinite(number):
                     candidates.append((number, bare))
-            if not candidates:
-                result.append("—")
-            else:
+            if candidates:
                 _number, formatted = min(candidates, key=lambda item: item[0])
                 result.append(formatted + "↓")
+                continue
+            is_classify = (k < len(self._measure_layout_sources)
+                           and self._measure_layout_sources[k][0] == "classify")
+            if is_classify:
+                breakdown = self._classify_group_breakdown(cells, first, end)
+                result.append("Boltz%" if breakdown is not None
+                             else self._classify_modal_text(cells, first, end))
+                continue
+            seen_order = []
+            counts = {}
+            for cell in cells[first:end]:
+                if cell in ("—", _SELF_CELL):
+                    continue
+                if cell not in counts:
+                    counts[cell] = 0
+                    seen_order.append(cell)
+                counts[cell] += 1
+            if not seen_order:
+                result.append("—")
+            else:
+                result.append(max(seen_order, key=lambda c: counts[c]))
         return result
+
+    @staticmethod
+    def _classify_modal_text(cells: List[str], first: int, end: int) -> str:
+        """The plain modal (most common) classification string across
+        ``[first, end)``, or the em-dash if none of them classified."""
+        seen_order = []
+        counts = {}
+        for cell in cells[first:end]:
+            if cell == "—":
+                continue
+            if cell not in counts:
+                counts[cell] = 0
+                seen_order.append(cell)
+            counts[cell] += 1
+        if not seen_order:
+            return "—"
+        return max(seen_order, key=lambda c: counts[c])
+
+    def _classify_group_breakdown(self, cells: List[str], first: int,
+                                  end: int) -> Optional[List[Tuple[str, float]]]:
+        """A collapsed CT#N group's Boltzmann breakdown as ``(class, pct)``
+        pairs (already sorted, already floored at 1%), or ``None`` if any
+        frame in ``[first, end)`` lacks a classification or a parseable
+        (always-Hartree) energy -- the caller falls back to the plain mode
+        in that case, same as when there is no energy at all."""
+        group_cells = cells[first:end]
+        entries = self.structures.entries[first:end]
+        if not group_cells or len(group_cells) != len(entries):
+            return None
+        if any(cell == "—" for cell in group_cells):
+            return None
+        energies = [cistrans.parse_energy(e.molecule.name) for e in entries]
+        if any(e is None for e in energies):
+            return None
+        breakdown = cistrans.boltzmann_breakdown(group_cells, energies)
+        return breakdown or None
 
     def _toggle_list_group_all(self, first: int, end: int,
                                label: Optional[str] = None) -> None:
@@ -1148,10 +1271,17 @@ class Viewer:
                 c.select_id == self._active_subset_id for c in self._rmsd_columns):
             self._active_subset_id = None
             self.widget.align_sel = []
+        # A classify column has no reference frame to lose -- its values
+        # are positional only, so this is the plain splice _reindex does
+        # for the other two, without the "drop if the reference is gone"
+        # half that doesn't apply here.
+        for column in self._classify_columns:
+            del column.values[first:end]
         # A tip left over from a column this removal just dropped would
         # otherwise sit in the status bar until the next mouse move.
         self._subset_hover_tip = ""
         self._full_rmsd_hover_tip = ""
+        self._classify_hover_tip = ""
 
         self._measure_layout_cache = None
         self._refresh_measure_w()
@@ -1355,6 +1485,8 @@ class Viewer:
         self._subset_remove_spans = []
         self._full_rmsd_header_spans = []
         self._full_rmsd_remove_spans = []
+        self._classify_header_spans = []
+        self._classify_remove_spans = []
         self._select_hint_span = None
         layout = self._measure_layout(list_w)
         total_w = list_w + self._layout_width(layout)
@@ -1484,6 +1616,15 @@ class Viewer:
                         x_col = col_offset + len(raw)
                         self._full_rmsd_remove_spans.append(
                             (row0, x_col, x_col + 1, full_idx))
+                if (align == "left" and k < len(self._measure_layout_sources)
+                        and self._measure_layout_sources[k][0] == "classify"):
+                    classify_idx = self._measure_layout_sources[k][1]
+                    self._classify_header_spans.append(
+                        (row0, col_offset, col_offset + len(cell_text), classify_idx))
+                    if raw.endswith(" ×"):
+                        x_col = col_offset + len(raw)
+                        self._classify_remove_spans.append(
+                            (row0, x_col, x_col + 1, classify_idx))
                 col_offset += len(cell_text)
                 if k != len(layout) - 1:
                     segs.append((" ", ""))          # untinted gap between columns
@@ -1530,7 +1671,7 @@ class Viewer:
         # the source name and its ALL control visible throughout the file.
         sticky = None
         if (0 < first < len(rows)
-                and rows[first][0] in ("struct", "collapsed")):
+                and rows[first][0] in ("struct", "collapsed", "boltz")):
             struct_i = rows[first][1]
             for candidate in range(first - 1, -1, -1):
                 if rows[candidate][0] != "group":
@@ -1571,6 +1712,24 @@ class Viewer:
                 drawn_rows += 1
                 self._list_group_summary_spans.append(
                     (row0, len(prefix), len(prefix) + len(visible_label), i, end))
+                continue
+            if kind == "boltz":
+                # One Boltzmann class per row (design: Boltzmann
+                # distribution) -- blank list-name area (nothing repeats
+                # "N frames"), blank in every OTHER measurement column,
+                # *text* ("cls XX.X%") only in the classify column.
+                end = self._list_group_end(i)
+                segs = [(" " * 3, ""), (" " * max(1, list_w - 3), "")]
+                if layout:
+                    segs += measure_segs(
+                        row0, self._list_boltz_row_cells(layout, text), "right")
+                if not put(row0, self._list_line(segs, total_w)):
+                    break
+                drawn_rows += 1
+                # Same toggle affordance as the "collapsed" row above it --
+                # clicking anywhere in this Boltzmann detail block still
+                # collapses/expands the group it belongs to.
+                self._list_group_summary_spans.append((row0, 0, list_w, i, end))
                 continue
             entry = sset[i]
             tint = tuple(int(max(0.0, min(1.0, c)) * 255) for c in entry.tint)
@@ -2742,6 +2901,7 @@ class Viewer:
         align_prompt = ("subset %d picked · Enter align · Esc cancel"
                         % len(self.widget.align_sel) if self.widget.align_mode else "")
         raw_left = (self._subset_hover_tip or self._full_rmsd_hover_tip
+                    or self._classify_hover_tip
                     or self._list_path_hover_tip
                     or align_prompt or measure
                     or self.widget.pick_refusal or self.widget.rep_note
@@ -3043,6 +3203,11 @@ class Viewer:
                             self._remove_full_rmsd_column(removed_full)
                             changed = True
                             continue
+                        removed_classify = self._classify_remove_hit(col, row)
+                        if removed_classify is not None:
+                            self._remove_classify_column(removed_classify)
+                            changed = True
+                            continue
                         subset_col = self._subset_header_hit(col, row)
                         if subset_col is not None:
                             self._activate_subset_column(subset_col)
@@ -3093,6 +3258,12 @@ class Viewer:
                             if full_tip != self._full_rmsd_hover_tip:
                                 self._full_rmsd_hover_tip = full_tip
                                 changed = True
+                            classify_col = self._classify_header_hit(col, row)
+                            classify_tip = (self._classify_tip(self._classify_columns[classify_col])
+                                           if classify_col is not None else "")
+                            if classify_tip != self._classify_hover_tip:
+                                self._classify_hover_tip = classify_tip
+                                changed = True
                             path_tip = self._list_path_hover_hit(col, row)
                             if path_tip != self._list_path_hover_tip:
                                 self._list_path_hover_tip = path_tip
@@ -3110,6 +3281,9 @@ class Viewer:
                             changed = True
                         if self._full_rmsd_hover_tip:
                             self._full_rmsd_hover_tip = ""
+                            changed = True
+                        if self._classify_hover_tip:
+                            self._classify_hover_tip = ""
                             changed = True
                         if self._list_path_hover_tip:
                             self._list_path_hover_tip = ""
@@ -3237,6 +3411,11 @@ class Viewer:
             self._pending_selection_label = None      # a fresh manual pick
             self._push_pointer("cell")
             self._msg = "pick untinted reference atoms, then press Enter"
+        elif key == "C":
+            # No overlay/reference needed -- classification is read-only
+            # and per-entry, so it works before 'C's r/R alignment cousins
+            # would even accept a keypress.
+            return self._finish_classification()
         elif key == "S":
             self._open_selection_picker()
         elif key == "x" and self.editable:
@@ -3486,6 +3665,8 @@ class Viewer:
         for column in self._full_rmsd_columns:
             column.values.extend([None] * added_count)
         for column in self._rmsd_columns:
+            column.values.extend([None] * added_count)
+        for column in self._classify_columns:
             column.values.extend([None] * added_count)
         self._measure_layout_cache = None
         self._refresh_measure_w()
@@ -3844,6 +4025,73 @@ class Viewer:
         self._msg = f"{column.header} deleted"
         self._refresh_measure_w()
 
+    def _classify_remove_hit(self, col: int, row: int) -> Optional[int]:
+        """Saved classify column index whose ``×`` was clicked."""
+        for r0, c0, c1, column_index in self._classify_remove_spans:
+            if r0 == row and c0 <= col < c1:
+                return column_index
+        return None
+
+    def _classify_header_hit(self, col: int, row: int) -> Optional[int]:
+        """Saved classify column index under a header hover, if any."""
+        for r0, c0, c1, column_index in self._classify_header_spans:
+            if r0 == row and c0 <= col < c1:
+                return column_index
+        return None
+
+    def _remove_classify_column(self, column_index: int) -> None:
+        column = self._classify_columns.pop(column_index)
+        self._classify_hover_tip = ""
+        self._msg = f"{column.header} deleted"
+        self._refresh_measure_w()
+
+    def _classify_tip(self, column: _ClassifyColumn) -> str:
+        """Status-bar spec for a CT#N header hover: what the letters mean,
+        plus whether collapsed rows are showing a Boltzmann breakdown or
+        (missing/unparseable energy) the plain modal string -- computed
+        fresh per hover rather than cached, since which one applies can
+        change as files are added or removed."""
+        base = ("cis/trans per peptide bond · ω=Cα-C-N-Cα, "
+                "|ω|<90° = cis · chains joined with /")
+        energies = [cistrans.parse_energy(e.molecule.name)
+                   for e in self.structures.entries]
+        missing = sum(1 for e in energies if e is None)
+        if not energies:
+            return base
+        if missing:
+            return (base + f" · collapsed rows show the mode "
+                    f"({missing} frame(s) have no XYZ-comment energy)")
+        return (base + f" · collapsed rows: Boltzmann-weighted "
+                f"(Hartree, {cistrans.TEMPERATURE_K:g} K)")
+
+    def _finish_classification(self) -> bool:
+        """Classify every loaded entry's peptide/peptoid backbone and
+        persist/update the CT#N column (design: cis/trans classification).
+
+        Unlike RMSD this needs no reference structure or overlay -- each
+        entry's classification comes from its own geometry alone -- so it
+        always covers every entry in ``self.structures``, marked or not.
+        There is also nothing to distinguish a second classify column from
+        the first, so this recomputes the existing one in place rather than
+        creating a duplicate.
+        """
+        sset = self.structures
+        if not sset.entries:
+            self._msg = "no structure loaded to classify"
+            return True
+        if self._classify_columns:
+            column = self._classify_columns[0]
+        else:
+            column = _ClassifyColumn(classify_id=self._next_classify_id, values=[])
+            self._next_classify_id += 1
+            self._classify_columns.append(column)
+        column.values = [cistrans.classify_cis_trans(entry.molecule)
+                         for entry in sset.entries]
+        self._msg = f"{column.header} classified {len(column.values)} frame(s)"
+        self._measure_layout_cache = None
+        self._refresh_measure_w()
+        return True
+
     def _remove_subset_column(self, column_index: int) -> None:
         """Delete one saved subset and disarm it if it was active."""
         column = self._rmsd_columns.pop(column_index)
@@ -3922,6 +4170,13 @@ class Viewer:
             header = column.header + ("*" if self._subset_column_stale(column) else "")
             columns.append(("subset", i, f"{header} ×", column.indices,
                             False, cells[:len(self.structures)]))
+        for i, column in enumerate(self._classify_columns):
+            cells = list(column.values[:len(self.structures)])
+            if len(cells) < len(self.structures):
+                cells.extend([None] * (len(self.structures) - len(cells)))
+            cells = [c if c is not None else "—" for c in cells]
+            columns.append(("classify", i, f"{column.header} ×", (),
+                            False, cells))
         if not columns or len(self.structures) <= 1:
             self._measure_layout_sources = []
             return []
@@ -3930,6 +4185,7 @@ class Viewer:
                       tuple(c.values)) for c in self._full_rmsd_columns),
                tuple((c.select_id, c.reference_index, c.indices,
                       tuple(c.values)) for c in self._rmsd_columns),
+               tuple((c.classify_id, tuple(c.values)) for c in self._classify_columns),
                list_w, self._cols, self.structures.active_index,
                tuple((id(e.molecule), e.revision) for e in self.structures.entries))
         if self._measure_layout_cache is not None and self._measure_layout_cache[0] == key:
@@ -3949,6 +4205,17 @@ class Viewer:
                 cells = saved_cells
             header_cell = f"{header} ×" if removable else header
             width = max(len(header_cell), max((len(c) for c in cells), default=1))
+            if source == "classify":
+                # A collapsed group with a Boltzmann breakdown draws each
+                # class on its OWN row ("cls XX.X%" -- see
+                # _list_display_rows), never all of them joined on one
+                # line, so the widest such row is at most the widest
+                # per-frame classification string plus room for " 100.0%".
+                # Reserving that unconditionally means this column's width
+                # never has to depend on grouping/collapse state, unlike
+                # every other column here.
+                longest = max((len(c) for c in cells if c != "—"), default=0)
+                width = max(width, longest + len(" 100.0%"), len("Boltz%"))
             cost = width + 2 + (1 if out else 0)   # padding, plus the gap before it
             if used + cost > available:
                 break
@@ -4010,6 +4277,13 @@ class Viewer:
         "replace the set with a single entry", which would silently discard
         every other loaded structure on the first press of 'n'.
         """
+        # A genuine frame change is a fresh interaction (same reasoning as
+        # widget.handle_event's own "fresh interaction clears msg"): a
+        # stale message from some earlier action (e.g. "<file>: collapsed")
+        # must not keep masking the status bar's fallback molecule-info
+        # line -- which is where a newly active frame's XYZ-comment energy
+        # actually shows.
+        self._msg = ""
         if self.widget.measure_mode:
             # Freeze BEFORE switching: the header text is computed from the
             # CURRENT (about-to-be-old) active structure's symbols, and
@@ -4030,6 +4304,12 @@ class Viewer:
         resyncs the list cursor to it (design §4.3: 'reset to it by every
         set_active'), and refreshes the widget (camera fit, hover/undo
         reset) without discarding the rest of the StructureSet."""
+        # See _cycle_frame: a fresh frame selection must not leave a stale
+        # message (e.g. a collapse/expand toggle's) sitting over the
+        # status bar's fallback molecule-info line. Callers that want their
+        # own message (e.g. arming an RMSD column) set it AFTER calling
+        # this, so it is never clobbered.
+        self._msg = ""
         if self.widget.measure_mode:
             self._freeze_measure_sel(tuple(self.widget.measure_sel))
         self._disarm_alignment_for_main_change()
