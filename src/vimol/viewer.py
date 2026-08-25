@@ -1810,6 +1810,15 @@ class Viewer:
             pending = " \u00b7 perceiving bonds\u2026" if sset.bonds_pending() else ""
             status = (f" overlay {membership}"
                       + (" \u00b7 aligned" if aligned else "") + pending)
+            # Bounded by the STRIP, not by total_w: this is the strip's own
+            # footer, and the measurement table's width has nothing to do
+            # with it -- a long membership list running out under those
+            # columns is what put this line out of true with the rule and
+            # legend above it. The ellipsis earns its column: a cut landing
+            # mid-number ("...+13+1") reads as frame 1 rather than as a
+            # list that kept going.
+            if len(status) > list_w:
+                status = status[:max(0, list_w - 1)] + "\u2026"
             put(row0, self._list_line([(status, muted)], total_w))
             row0 += 1
         put(row0, self._list_line([(" camera shared", muted)], total_w))
