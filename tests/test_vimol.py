@@ -1616,6 +1616,28 @@ def test_collapsing_erases_the_frame_rows_it_stops_drawing(tmp_path):
         os.close(fd)
 
 
+def test_selecting_a_frame_after_collapse_toggle_clears_the_stale_message(tmp_path):
+    """A collapse/expand toggle's status message ("<file>: collapsed") must
+    not linger once a different frame is selected -- it would otherwise
+    keep masking the status bar's fallback molecule-info line, which is
+    where a newly active frame's XYZ-comment energy actually shows."""
+    v, fd = _traj_viewer(tmp_path, n=4, fd_name="msg-clear.bin")
+    try:
+        v._toggle_list_group_collapsed(0, 4)
+        assert "collapsed" in v._msg
+
+        v._activate_structure(1)
+        assert v._msg == ""
+
+        v._toggle_list_group_collapsed(0, 4)
+        assert "expanded" in v._msg
+
+        v._cycle_frame(1)
+        assert v._msg == ""
+    finally:
+        os.close(fd)
+
+
 def test_collapsed_summary_gets_sticky_filename_and_live_frame_count(tmp_path):
     from vimol.structures import StructureSet
     from vimol.viewer import Viewer
@@ -3944,6 +3966,408 @@ def test_rmsd_reference_row_reads_self_and_a_never_run_row_stays_a_dash(tmp_path
 
         text = v._draw_list().decode("utf-8", "replace")
         assert "Self" in text
+    finally:
+        os.close(fd)
+
+
+# -- cis/trans classification (C key) ----------------------------------
+
+def _dipeptide_mol(trans):
+    """N0 CA1 C2 O3 - N4 CA5 C6 O7, one peptide bond. *trans* selects
+    omega≈180° (trans) or omega≈0° (cis) at that bond -- geometry ground-
+    truthed against vimol.editor.measure_value in tests/test_cistrans.py."""
+    from vimol.molecule import Molecule
+
+    ca5_y = -1.2 if trans else 1.2
+    positions = np.array([
+        [-1.5, -1.0, 0.0], [-0.5, 1.2, 0.0], [0.0, 0.0, 0.0], [-0.5, -1.5, 1.0],
+        [1.33, 0.0, 0.0], [1.33, ca5_y, 0.0], [2.5, -1.0, 0.0], [3.0, -2.0, 0.0],
+    ])
+    mol = Molecule(symbols=["N", "C", "C", "O", "N", "C", "C", "O"], positions=positions)
+    mol.bonds = [
+        (0, 1, 1), (1, 2, 1), (2, 3, 2), (2, 4, 1),
+        (4, 5, 1), (5, 6, 1), (6, 7, 2),
+    ]
+    return mol
+
+
+def test_C_key_classifies_every_entry_without_needing_overlay(tmp_path):
+    """Unlike r/R, classification needs no reference frame or overlay -- it
+    is a property of each entry's own geometry. Neither entry is marked
+    here, yet both still get classified."""
+    from vimol.structures import StructureSet
+    from vimol.viewer import Viewer
+
+    sset = StructureSet()
+    sset.append(_dipeptide_mol(True), label="trans.xyz")
+    sset.append(_dipeptide_mol(False), label="cis.xyz")
+    fd = os.open(str(tmp_path / "classify.bin"), os.O_WRONLY | os.O_CREAT, 0o644)
+    try:
+        v = Viewer(sset[0].molecule, structures=sset, fd_out=fd)
+        v._cols, v._rows, v._list_w = 200, 30, 40
+        assert not v.structures.overlay
+        assert v._driver_key("C") is True
+
+        layout = v._measure_layout(v._list_w)
+        assert [h for h, _w, _v, _r in layout] == ["CT#1 ×"]
+        assert layout[0][2] == ["t", "c"]
+    finally:
+        os.close(fd)
+
+
+def test_C_key_recomputes_the_same_column_rather_than_duplicating(tmp_path):
+    from vimol.structures import StructureSet
+    from vimol.viewer import Viewer
+
+    sset = StructureSet()
+    sset.append(_dipeptide_mol(True), label="a.xyz")
+    fd = os.open(str(tmp_path / "classify-reuse.bin"), os.O_WRONLY | os.O_CREAT, 0o644)
+    try:
+        v = Viewer(sset[0].molecule, structures=sset, fd_out=fd)
+        v._cols, v._rows, v._list_w = 200, 30, 40
+        v._finish_classification()
+        v._finish_classification()
+        assert len(v._classify_columns) == 1
+        assert v._classify_columns[0].header == "CT#1"
+    finally:
+        os.close(fd)
+
+
+def test_classify_column_header_marks_itself_stale_after_an_edit(tmp_path):
+    """Same §4.4 convention as the RMSD columns: the strings stay readable
+    (they were true once) but an edited geometry must not read as currently
+    classified. Recomputing with C clears the marker."""
+    from vimol.structures import StructureSet
+    from vimol.viewer import Viewer
+
+    sset = StructureSet()
+    sset.append(_dipeptide_mol(True), label="a.xyz")
+    sset.append(_dipeptide_mol(False), label="b.xyz")
+    fd = os.open(str(tmp_path / "classify-stale.bin"), os.O_WRONLY | os.O_CREAT, 0o644)
+    try:
+        v = Viewer(sset[0].molecule, structures=sset, fd_out=fd)
+        v._cols, v._rows, v._list_w = 200, 30, 40
+        v._finish_classification()
+        assert v._measure_layout(v._list_w)[0][0] == "CT#1 ×"
+
+        entry = v.structures[0]
+        entry.molecule.positions[5][1] *= -1.0     # flip the omega
+        entry.touch()
+        assert v._measure_layout(v._list_w)[0][0] == "CT#1* ×"
+
+        v._finish_classification()
+        assert v._measure_layout(v._list_w)[0][0] == "CT#1 ×"
+    finally:
+        os.close(fd)
+
+
+def test_single_structure_classification_lands_in_the_message(tmp_path):
+    """One loaded structure never gets a measurement table (it needs 2+
+    rows), so the status message is the only place its classification can
+    appear -- and a molecule with no backbone must say so instead of the
+    misleading 'classified 1 frame'."""
+    from vimol.molecule import Molecule
+    from vimol.structures import StructureSet
+    from vimol.viewer import Viewer
+
+    sset = StructureSet()
+    sset.append(_dipeptide_mol(True), label="pep.xyz")
+    fd = os.open(str(tmp_path / "classify-single.bin"), os.O_WRONLY | os.O_CREAT, 0o644)
+    try:
+        v = Viewer(sset[0].molecule, structures=sset, fd_out=fd)
+        v._finish_classification()
+        assert v._msg == "CT#1: t"
+    finally:
+        os.close(fd)
+
+    sset = StructureSet()
+    sset.append(Molecule(symbols=["C"], positions=np.zeros((1, 3))), label="c.xyz")
+    fd = os.open(str(tmp_path / "classify-none.bin"), os.O_WRONLY | os.O_CREAT, 0o644)
+    try:
+        v = Viewer(sset[0].molecule, structures=sset, fd_out=fd)
+        v._finish_classification()
+        assert "no peptide backbone" in v._msg
+    finally:
+        os.close(fd)
+
+
+def test_classify_column_x_click_removes_it(tmp_path):
+    from vimol.structures import StructureSet
+    from vimol.viewer import Viewer
+
+    sset = StructureSet()
+    sset.append(_dipeptide_mol(True), label="a.xyz")
+    sset.append(_dipeptide_mol(False), label="b.xyz")
+    fd = os.open(str(tmp_path / "classify-remove.bin"), os.O_WRONLY | os.O_CREAT, 0o644)
+    try:
+        v = Viewer(sset[0].molecule, structures=sset, fd_out=fd)
+        v._cols, v._rows, v._list_w = 200, 30, 40
+        v._finish_classification()
+        v._draw_list()
+        header_cell = v._measure_layout(v._list_w)[0][0]
+        assert header_cell == "CT#1 ×"
+
+        r0, c0, c1, idx = v._classify_remove_spans[0]
+        assert v._classify_remove_hit(c0, r0) == idx
+        v._remove_classify_column(idx)
+        assert v._classify_columns == []
+        assert "CT#1 deleted" in v._msg
+    finally:
+        os.close(fd)
+
+
+def test_collapsed_group_shows_the_modal_classification_without_energy(tmp_path):
+    """No XYZ-comment energy on any frame (the phase-1 case, still the
+    fallback once Boltzmann exists) -> plain modal string."""
+    from vimol.structures import StructureSet
+    from vimol.viewer import Viewer
+
+    sset = StructureSet()
+    sset.append(_dipeptide_mol(True), label="a.xyz", path="/d/a.xyz")
+    sset.append(_dipeptide_mol(True), label="b.xyz", path="/d/a.xyz")
+    sset.append(_dipeptide_mol(False), label="c.xyz", path="/d/a.xyz")
+    fd = os.open(str(tmp_path / "collapsed-mode.bin"), os.O_WRONLY | os.O_CREAT, 0o644)
+    try:
+        v = Viewer(sset[0].molecule, structures=sset, fd_out=fd)
+        v._cols, v._rows, v._list_w = 200, 30, 40
+        v._finish_classification()
+        layout = v._measure_layout(v._list_w)
+        assert v._list_collapsed_measure_cells(layout, 0, 3) == ["t"]
+    finally:
+        os.close(fd)
+
+
+def test_collapsed_group_with_no_classification_shows_a_dash(tmp_path):
+    from vimol.molecule import Molecule
+    from vimol.structures import StructureSet
+    from vimol.viewer import Viewer
+
+    sset = StructureSet()
+    sset.append(Molecule(symbols=["C"], positions=np.zeros((1, 3))), label="a.xyz")
+    sset.append(Molecule(symbols=["C"], positions=np.zeros((1, 3))), label="b.xyz")
+    fd = os.open(str(tmp_path / "collapsed-dash.bin"), os.O_WRONLY | os.O_CREAT, 0o644)
+    try:
+        v = Viewer(sset[0].molecule, structures=sset, fd_out=fd)
+        v._cols, v._rows, v._list_w = 200, 30, 40
+        v._finish_classification()
+        layout = v._measure_layout(v._list_w)
+        assert v._list_collapsed_measure_cells(layout, 0, 2) == ["—"]
+    finally:
+        os.close(fd)
+
+
+def test_collapsed_group_shows_boltz_header_and_per_class_detail_rows(tmp_path):
+    """Boltzmann-weighted classes get their own row each, not crammed onto
+    one line -- the collapsed summary row just shows a 'Boltz%' header, and
+    _list_display_rows is where the actual per-class rows are generated
+    (energies weight population, NOT frame count -- the single lowest-
+    energy 'c' frame here outweighs the two higher-energy 't' frames)."""
+    from vimol.structures import StructureSet
+    from vimol.viewer import Viewer
+
+    trans_a = _dipeptide_mol(True)
+    trans_a.name = "-100.0000000"
+    trans_b = _dipeptide_mol(True)
+    trans_b.name = "-100.0007000"
+    cis_a = _dipeptide_mol(False)
+    cis_a.name = "-100.0012000"
+
+    sset = StructureSet()
+    sset.append(trans_a, label="a.xyz", path="/d/a.xyz")
+    sset.append(trans_b, label="b.xyz", path="/d/a.xyz")
+    sset.append(cis_a, label="c.xyz", path="/d/a.xyz")
+    fd = os.open(str(tmp_path / "collapsed-boltzmann.bin"), os.O_WRONLY | os.O_CREAT, 0o644)
+    try:
+        v = Viewer(sset[0].molecule, structures=sset, fd_out=fd)
+        v._cols, v._rows, v._list_w = 200, 30, 40
+        v._finish_classification()
+        v._toggle_list_group_collapsed(0, 3)
+
+        layout = v._measure_layout(v._list_w)
+        assert v._list_collapsed_measure_cells(layout, 0, 3) == ["Boltz%"]
+
+        rows = [(kind, i, text) for kind, i, text in v._list_display_rows()
+               if kind != "group"]
+        assert rows == [
+            ("collapsed", 0, "3 frames"),
+            ("boltz", 0, "c 53.5%"),
+            ("boltz", 0, "t 46.5%"),
+        ]
+    finally:
+        os.close(fd)
+
+
+def test_classify_column_width_fits_a_single_boltzmann_detail_row(tmp_path):
+    """The column width _measure_layout fixes must already fit the widest
+    SINGLE detail row ("cls XX.X%") -- each class draws on its own row now,
+    never joined together, so an under-sized column would silently
+    truncate or misrender a detail row at draw time."""
+    from vimol.structures import StructureSet
+    from vimol.viewer import Viewer
+
+    trans_a = _dipeptide_mol(True)
+    trans_a.name = "-100.0000000"
+    cis_a = _dipeptide_mol(False)
+    cis_a.name = "-100.0012000"
+
+    sset = StructureSet()
+    sset.append(trans_a, label="a.xyz", path="/d/a.xyz")
+    sset.append(cis_a, label="b.xyz", path="/d/a.xyz")
+    fd = os.open(str(tmp_path / "classify-width.bin"), os.O_WRONLY | os.O_CREAT, 0o644)
+    try:
+        v = Viewer(sset[0].molecule, structures=sset, fd_out=fd)
+        v._cols, v._rows, v._list_w = 200, 30, 40
+        v._finish_classification()
+        v._toggle_list_group_collapsed(0, 2)
+
+        layout = v._measure_layout(v._list_w)
+        width = layout[0][1]
+        detail_rows = [text for kind, _i, text in v._list_display_rows()
+                       if kind == "boltz"]
+        assert detail_rows                          # the breakdown produced rows
+        assert all(len(text) <= width for text in detail_rows)
+        assert width > len("t")                      # not just the per-frame width
+    finally:
+        os.close(fd)
+
+
+def test_boltzmann_expansion_keeps_scroll_budgeting_and_the_last_group_reachable(tmp_path):
+    """Six collapsed groups, each with its own Boltzmann breakdown (the
+    real-world scenario this was built for) -- the row COUNT downstream
+    (scroll, capacity, ensure_visible) must match what actually gets drawn,
+    or the detail rows silently eat into groups below them with no way to
+    scroll back to what got pushed off (the failure mode a draw-time-only
+    expansion, rather than one baked into _list_display_rows, would have
+    had)."""
+    from vimol.structures import StructureSet
+    from vimol.viewer import Viewer
+
+    sset = StructureSet()
+    n_groups = 6
+    for g in range(n_groups):
+        trans_a = _dipeptide_mol(True)
+        trans_a.name = "-100.0000000"
+        trans_b = _dipeptide_mol(True)
+        trans_b.name = "-100.0007000"
+        cis_a = _dipeptide_mol(False)
+        cis_a.name = "-100.0012000"
+        path = f"/d/g{g}.xyz"
+        sset.append(trans_a, label=f"g{g}#1", path=path)
+        sset.append(trans_b, label=f"g{g}#2", path=path)
+        sset.append(cis_a, label=f"g{g}#3", path=path)
+
+    fd = os.open(str(tmp_path / "boltz-budget.bin"), os.O_WRONLY | os.O_CREAT, 0o644)
+    try:
+        v = Viewer(sset[0].molecule, structures=sset, fd_out=fd)
+        v._cols, v._rows, v._list_w = 200, 14, 40   # a short pane -- forces scrolling
+        v._finish_classification()
+        for g in range(n_groups):
+            v._toggle_list_group_collapsed(3 * g, 3 * g + 3)
+
+        rows = v._list_display_rows()
+        # group header + collapsed summary + 2 Boltzmann detail rows, x6.
+        assert len(rows) == n_groups * 4
+        last_group_first = 3 * (n_groups - 1)
+        assert rows.count(("boltz", last_group_first, "c 53.5%")) == 1
+        assert rows.count(("boltz", last_group_first, "t 46.5%")) == 1
+
+        cap = v._list_capacity()
+        assert cap < len(rows)                       # the scenario this actually tests
+        assert v._list_max_scroll() == len(rows) - cap
+
+        # The last group's collapsed row must still be reachable by
+        # scrolling all the way down -- not pushed permanently off-screen
+        # by rows a stale (unexpanded) row count didn't know to budget for.
+        v._list_ensure_visible(last_group_first)
+        collapsed_row = next(
+            r for r, (kind, i, _t) in enumerate(rows)
+            if kind == "collapsed" and i == last_group_first)
+        assert v._list_scroll <= collapsed_row < v._list_scroll + cap
+    finally:
+        os.close(fd)
+
+
+def test_collapsed_group_falls_back_to_mode_when_one_frame_lacks_energy(tmp_path):
+    """The gate is ALL frames in the group, not most of them -- one
+    unparseable comment must not silently drop that frame's weight."""
+    from vimol.structures import StructureSet
+    from vimol.viewer import Viewer
+
+    trans_a = _dipeptide_mol(True)
+    trans_a.name = "-100.0000000"
+    trans_b = _dipeptide_mol(True)
+    trans_b.name = "not an energy"
+    cis_a = _dipeptide_mol(False)
+    cis_a.name = "-100.0012000"
+
+    sset = StructureSet()
+    sset.append(trans_a, label="a.xyz", path="/d/a.xyz")
+    sset.append(trans_b, label="b.xyz", path="/d/a.xyz")
+    sset.append(cis_a, label="c.xyz", path="/d/a.xyz")
+    fd = os.open(str(tmp_path / "collapsed-partial-energy.bin"), os.O_WRONLY | os.O_CREAT, 0o644)
+    try:
+        v = Viewer(sset[0].molecule, structures=sset, fd_out=fd)
+        v._cols, v._rows, v._list_w = 200, 30, 40
+        v._finish_classification()
+        layout = v._measure_layout(v._list_w)
+        assert v._list_collapsed_measure_cells(layout, 0, 3) == ["t"]
+    finally:
+        os.close(fd)
+
+
+def test_classify_tip_reports_energy_status(tmp_path):
+    from vimol.structures import StructureSet
+    from vimol.viewer import Viewer
+
+    a = _dipeptide_mol(True)
+    a.name = "-100.0000000"
+    b = _dipeptide_mol(False)
+    b.name = "-100.0012000"
+
+    sset = StructureSet()
+    sset.append(a, label="a.xyz")
+    sset.append(b, label="b.xyz")
+    fd = os.open(str(tmp_path / "classify-tip.bin"), os.O_WRONLY | os.O_CREAT, 0o644)
+    try:
+        v = Viewer(sset[0].molecule, structures=sset, fd_out=fd)
+        v._finish_classification()
+        tip = v._classify_tip(v._classify_columns[0])
+        assert "Boltzmann-weighted" in tip and "Hartree" in tip
+
+        b.name = "no energy here"
+        tip = v._classify_tip(v._classify_columns[0])
+        assert "1 frame(s) have no XYZ-comment energy" in tip
+    finally:
+        os.close(fd)
+
+
+def test_group_remove_reindexes_classify_column_across_the_gap(tmp_path):
+    """A classify column's values are purely positional (no reference frame
+    to lose), so removing a file before it must splice the values the same
+    way the RMSD columns' values are spliced."""
+    from vimol.structures import StructureSet
+    from vimol.viewer import Viewer, _ClassifyColumn
+
+    sset = StructureSet()
+    mol = vimol.load(os.path.join(EX, "methane.xyz"))
+    sset.append(mol, label="doomed1", path="/d/doomed.xyz")
+    sset.append(mol, label="doomed2", path="/d/doomed.xyz")
+    sset.append(mol, label="ref", path="/d/ref.xyz")
+    sset.append(mol, label="other", path="/d/other.xyz")
+    fd = os.open(str(tmp_path / "classify-reindex.bin"), os.O_WRONLY | os.O_CREAT, 0o644)
+    try:
+        v = Viewer(mol, structures=sset, fd_out=fd)
+        v._update_geometry()
+        v._list_w = 28
+        v._classify_columns.append(_ClassifyColumn(
+            classify_id=1, values=[None, None, "t", "c/t"]))
+        v._draw_list()
+
+        assert _click_group_remove(v, 0) is True     # deletes doomed1+doomed2
+        assert [e.label for e in v.structures] == ["ref", "other"]
+
+        column = v._classify_columns[0]
+        assert column.values == ["t", "c/t"]
     finally:
         os.close(fd)
 
