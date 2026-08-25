@@ -2370,70 +2370,38 @@ def test_viewer_list_active_and_marked_row_markers(tmp_path):
         os.close(fd)
 
 
-def test_viewer_list_footer_overlay_and_camera_shared(tmp_path):
+def test_viewer_list_footer_ends_at_the_legend(tmp_path):
+    """The 'overlay <membership>' identity and the constant 'camera shared'
+    line were both retired: the highlighted ALL buttons and the STRUCTURES
+    count already say who is in the overlay, and a line that never changes
+    is help text, not status. Nothing follows the legend now, overlay on or
+    off -- those rows go to structures instead."""
     v, fd = _multi_viewer(tmp_path)
     try:
+        text = v._draw_list().decode("utf-8", "replace")
+        assert "camera shared" not in text and "overlay" not in text
+
         v.structures.overlay = True
         v.structures.toggle_mark(2)
         text = v._draw_list().decode("utf-8", "replace")
-        assert "overlay 1+3" in text
-        assert "camera shared" in text
+        assert "camera shared" not in text and "overlay" not in text
     finally:
         os.close(fd)
 
 
-def test_long_overlay_membership_stays_inside_the_strip(tmp_path):
-    """The footer belongs to the strip, so a long membership list must be
-    bounded by list_w -- not by the strip PLUS the measurement table, which
-    is what let it run out under the CT/RMSD columns and sit visibly out of
-    true with the rule and legend above it."""
-    from vimol.structures import StructureSet
-    from vimol.viewer import Viewer
-
-    sset = StructureSet()
-    for i in range(20):
-        sset.append(_dipeptide_mol(i % 2 == 0), label=f"f{i}", path="/d/ens.xyz")
-    sset.overlay = True
-    for entry in sset.entries:
-        entry.marked = True
-    fd = os.open(str(tmp_path / "overlay-width.bin"), os.O_WRONLY | os.O_CREAT, 0o644)
-    try:
-        v = Viewer(sset[0].molecule, structures=sset, fd_out=fd)
-        v._cols, v._rows, v._list_w = 200, 40, 22
-        # A CT column is what makes this bite: without one the measurement
-        # table is empty, total_w collapses onto list_w, and the width
-        # assertion below would hold no matter what this code did.
-        v._finish_classification()
-        assert v._layout_width(v._measure_layout(v._list_w)) > 0
-        rows = [_visible(chunk).rstrip() for chunk
-                in re.split(r"\x1b\[\d+;\d+H",
-                            v._draw_list().decode("utf-8", "replace"))]
-        overlay_row = next(r for r in rows if r.lstrip().startswith("overlay"))
-        assert len(overlay_row) <= v._list_w
-        # Ellipsis, not a bare cut: "…+13+1" would read as frame 1 rather
-        # than as a list that kept going.
-        assert overlay_row.endswith("…")
-    finally:
-        os.close(fd)
-
-
-def test_short_overlay_membership_is_not_truncated(tmp_path):
+def test_strip_clearing_starts_one_past_the_last_row_it_drew(tmp_path):
+    """``_list_drawn_bottom`` is where the next draw begins wiping stale
+    rows. It has to land exactly one past the last row this draw painted:
+    one too high strands whatever the previous draw left directly under the
+    legend, and it is the retired status lines that used to occupy it."""
     v, fd = _multi_viewer(tmp_path)
     try:
-        v.structures.overlay = True
-        v.structures.toggle_mark(2)
-        text = v._draw_list().decode("utf-8", "replace")
-        assert "overlay 1+3" in text and "…" not in text
-    finally:
-        os.close(fd)
-
-
-def test_viewer_list_footer_blank_when_overlay_off(tmp_path):
-    v, fd = _multi_viewer(tmp_path)
-    try:
-        text = v._draw_list().decode("utf-8", "replace")
-        assert "overlay" not in text
-        assert "camera shared" in text
+        rows = _strip_rows(v)
+        # Rows the clearing loop wiped carry no text of their own; the last
+        # row actually PAINTED is the legend's final line.
+        painted = [r for r, text in rows.items() if _visible(text).strip()]
+        assert v._list_drawn_bottom == max(painted) + 1
+        assert "select" in _visible(rows[max(painted)])
     finally:
         os.close(fd)
 

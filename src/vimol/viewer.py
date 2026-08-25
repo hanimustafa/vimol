@@ -1795,33 +1795,17 @@ class Viewer:
                 word_start = len(" Shft+S to ")
                 self._select_hint_span = (row0 + k, word_start,
                                           word_start + len("select"))
-        # Status lines last: on a short panel they are the first thing to
-        # fall off the bottom (put() simply refuses), the legend the last.
-        row0 += 1 + len(self._list_legend())
-        if sset.overlay:
-            drawn = sset.drawn_indices()
-            membership = "+".join(str(i + 1) for i in drawn)
-            aligned = any(not sset[i].transform.is_identity for i in drawn)
-            # A big ALL-marked overlay backgrounds its bond perception
-            # (StructureSet.composite/poll_bonds) rather than blocking the
-            # UI; while that's still catching up, say so -- newly-marked
-            # frames drawing as loose atoms for a few seconds is otherwise
-            # unexplained.
-            pending = " \u00b7 perceiving bonds\u2026" if sset.bonds_pending() else ""
-            status = (f" overlay {membership}"
-                      + (" \u00b7 aligned" if aligned else "") + pending)
-            # Bounded by the STRIP, not by total_w: this is the strip's own
-            # footer, and the measurement table's width has nothing to do
-            # with it -- a long membership list running out under those
-            # columns is what put this line out of true with the rule and
-            # legend above it. The ellipsis earns its column: a cut landing
-            # mid-number ("...+13+1") reads as frame 1 rather than as a
-            # list that kept going.
-            if len(status) > list_w:
-                status = status[:max(0, list_w - 1)] + "\u2026"
-            put(row0, self._list_line([(status, muted)], total_w))
-            row0 += 1
-        put(row0, self._list_line([(" camera shared", muted)], total_w))
+        # The legend is the last thing the strip draws. There were two status
+        # lines under it -- an "overlay <membership>" identity and a constant
+        # "camera shared" -- and both were retired: the highlighted ALL
+        # buttons and the STRUCTURES count already say who is in the overlay,
+        # and a line that never changes is help text, not status. The rows
+        # they cost are worth more as structures.
+        #
+        # row0 must end ON the last row the strip drew -- the clearing loop
+        # below starts one past it, and leaving it any higher strands a row
+        # of whatever the previous draw put there.
+        row0 += len(legend)
         # Collapsing a file can retire hundreds of rows in one draw. The
         # molecule image sits to the right of the strip, so nothing else ever
         # repaints the column the strip just gave up -- clear it here, the
