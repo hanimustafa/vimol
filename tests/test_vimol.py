@@ -2401,7 +2401,10 @@ def test_strip_clearing_starts_one_past_the_last_row_it_drew(tmp_path):
         # row actually PAINTED is the legend's final line.
         painted = [r for r, text in rows.items() if _visible(text).strip()]
         assert v._list_drawn_bottom == max(painted) + 1
-        assert "select" in _visible(rows[max(painted)])
+        # The legend's last row, which is now a control hint rather than the
+        # select line -- the point is that the mark tracks whatever the strip
+        # actually painted last, not a row assumed to be there.
+        assert _visible(rows[max(painted)]).strip().startswith("1-6")
     finally:
         os.close(fd)
 
@@ -2901,54 +2904,6 @@ def _help_rows(v):
     return {int(parts[i]) - 1: parts[i + 2] for i in range(1, len(parts), 3)}
 
 
-def _corner_hint_rows(v):
-    """{0-based screen row: the SGR text drawn there} for one _draw_corner_hint()."""
-    parts = re.split(r"\x1b\[(\d+);(\d+)H", v._draw_corner_hint().decode("utf-8", "replace"))
-    return {int(parts[i]) - 1: parts[i + 2] for i in range(1, len(parts), 3)}
-
-
-def test_corner_hint_shows_exactly_the_three_essential_bindings(tmp_path):
-    v, fd = _multi_viewer(tmp_path)
-    try:
-        v._cols, v._rows = 100, 30
-        v._list_w = 0
-        rows = _corner_hint_rows(v)
-        text = "".join(_visible(t) for t in rows.values())
-        assert "z" in text and "center" in text
-        assert "r" in text and "align" in text
-        assert "1-6" in text and "display modes" in text
-        assert "opt" not in text.lower()          # not documented here, by design
-    finally:
-        os.close(fd)
-
-
-@pytest.mark.parametrize("cols,rows_h", [(17, 40), (8, 40), (120, 3), (120, 2)])
-def test_corner_hint_hides_itself_rather_than_showing_a_truncated_stub(
-        tmp_path, monkeypatch, cols, rows_h):
-    """A clipped hint reads as noise ('z    cent', or a lone 'z'), and unlike
-    the help panel it has no '─ more ─' foot to admit it. Below the size its
-    three lines need, it draws nothing at all."""
-    v, fd = _multi_viewer(tmp_path)
-    try:
-        v._cols, v._rows = cols, rows_h
-        v._list_w = 0
-        assert _overlay_writes(v, monkeypatch) == ""
-    finally:
-        os.close(fd)
-
-
-def test_corner_hint_sits_above_the_status_bar_right_of_the_structure_list(tmp_path):
-    v, fd = _multi_viewer(tmp_path)
-    try:
-        v._cols, v._rows = 100, 30
-        v._list_w = 20
-        top, left, width, height = v._corner_hint_geometry()
-        assert left == v._list_w + v._measure_w
-        assert top + height <= v._rows - 1        # 0-based: status bar sits at row _rows-1
-    finally:
-        os.close(fd)
-
-
 def _overlay_writes(v, monkeypatch):
     """Bytes one _draw_active_overlay() writes to the terminal."""
     from vimol import kitty
@@ -2958,72 +2913,63 @@ def _overlay_writes(v, monkeypatch):
     return bytes(sink).decode("utf-8", "replace")
 
 
-def _cells(text):
-    """{(row0, col0): char} actually painted by an SGR-decorated write."""
-    out = {}
-    parts = re.split(r"\x1b\[(\d+);(\d+)H", text)
-    for i in range(1, len(parts), 3):
-        r0, c0 = int(parts[i]) - 1, int(parts[i + 1]) - 1
-        for j, ch in enumerate(_visible(parts[i + 2])):
-            out[(r0, c0 + j)] = ch
-    return out
+def _legend_text(v):
+    """Every legend row's printable text, one string per row."""
+    return ["".join(t for t, _sgr in segs) for segs in v._list_legend()]
 
 
-def test_opening_an_overlay_erases_the_corner_hint_it_does_not_cover(
-        tmp_path, monkeypatch):
-    """The hint paints opaque text cells over the (negatively z-indexed)
-    image, and nothing repaints them -- so without an explicit teardown it
-    stays on screen beside an open help panel. Suppressing it in the
-    dispatch is not enough; its cells must be blanked."""
+def test_legend_carries_the_three_essential_bindings(tmp_path):
+    """z / r / 1-6 used to hang in the render viewport's bottom-left corner,
+    orphaned from every other hint on screen. They ride in the structure
+    strip's legend now, with the rest of the "how to drive this" text."""
     v, fd = _multi_viewer(tmp_path)
     try:
-        v._cols, v._rows = 120, 40
-        v._list_w = 0
-        top, left, width, height = v._corner_hint_geometry()
-        painted = _cells(_overlay_writes(v, monkeypatch))
-        assert any(painted.get((top, left + c), " ") != " " for c in range(width))
-
-        v._show_help = True                       # the help panel takes over
-        after = _cells(_overlay_writes(v, monkeypatch))
-        # Every hint cell must be EXPLICITLY repainted blank. Merely being
-        # absent from this frame's writes is the bug: the terminal keeps
-        # whatever the previous frame left there.
-        for r in range(top, top + height):
-            for c in range(left, left + width):
-                assert (r, c) in after, ("never repainted", r, c)
-                assert after[(r, c)] == " ", (r, c, after[(r, c)])
+        text = "".join(_legend_text(v))
+        assert "z" in text and "center" in text
+        assert "r" in text and "align" in text
+        assert "1-6" in text and "styles" in text
+        assert "opt" not in text.lower()          # not documented here, by design
     finally:
         os.close(fd)
 
 
-def test_corner_hint_teardown_leaves_the_structure_strip_alone(tmp_path, monkeypatch):
-    """The erase must be column-scoped, not whole-row: _draw_list paints the
-    strip earlier in the SAME frame, so wiping those rows end-to-end would
-    blank the strip until the next frame."""
+def test_legend_lines_fit_the_narrowest_strip(tmp_path):
+    """Every legend row stays inside the rule's right edge at _LIST_W_MIN --
+    the legend is written to that contract, and the control hints joining it
+    do not get to be the exception ("1-6  display modes" would not have fit,
+    which is why the label is "styles")."""
+    from vimol.viewer import _LIST_W_MIN
+
     v, fd = _multi_viewer(tmp_path)
     try:
-        v._cols, v._rows = 120, 40
-        v._list_w = 20
-        top, left, _width, height = v._corner_hint_geometry()
-        _overlay_writes(v, monkeypatch)           # draw the hint
-        v._show_help = True
-        erased = _cells(_overlay_writes(v, monkeypatch))
-        for r in range(top, top + height):
-            for c in range(0, v._list_w):
-                assert (r, c) not in erased, (r, c)
+        budget = _LIST_W_MIN - 1        # the rule is " " + (list_w - 2) wide
+        for line in _legend_text(v):
+            assert len(line) <= budget, (len(line), line)
     finally:
         os.close(fd)
 
 
-def test_draw_active_overlay_shows_corner_hint_by_default(tmp_path, monkeypatch):
+def test_select_hint_span_follows_the_select_line_not_the_last_one(tmp_path):
+    """The click target used to be pinned to the legend's LAST row. The
+    control hints sit after the select line now, so a positional test would
+    have quietly moved it onto "1-6  styles"."""
     v, fd = _multi_viewer(tmp_path)
     try:
-        calls = []
-        for name in ("_draw_help", "_draw_periodic_table", "_draw_geometry_picker",
-                     "_draw_selection_picker", "_draw_file_browser", "_draw_corner_hint"):
-            monkeypatch.setattr(v, name, lambda *_a, n=name: calls.append(n))
-        v._draw_active_overlay()
-        assert calls == ["_draw_corner_hint"]
+        v._draw_list()
+        row, c0, c1 = v._select_hint_span
+        assert _visible(_strip_rows(v)[row])[c0:c1] == "select"
+    finally:
+        os.close(fd)
+
+
+def test_draw_active_overlay_draws_nothing_by_default(tmp_path, monkeypatch):
+    """With no help panel and no picker open the overlay layer is silent. It
+    used to paint the corner hint here unconditionally -- which is exactly
+    why that hint also needed an explicit teardown."""
+    v, fd = _multi_viewer(tmp_path)
+    try:
+        v._cols, v._rows = 120, 40
+        assert _overlay_writes(v, monkeypatch) == ""
     finally:
         os.close(fd)
 
@@ -3035,18 +2981,17 @@ def test_draw_active_overlay_shows_corner_hint_by_default(tmp_path, monkeypatch)
     ("_mode", "selection_picker"),
     ("_mode", "file_browser"),
 ])
-def test_draw_active_overlay_suppresses_corner_hint_for_other_overlays(
+def test_draw_active_overlay_dispatches_exactly_one_panel(
         tmp_path, monkeypatch, mode_attr, mode_value):
     v, fd = _multi_viewer(tmp_path)
     try:
         calls = []
         for name in ("_draw_help", "_draw_periodic_table", "_draw_geometry_picker",
-                     "_draw_selection_picker", "_draw_file_browser", "_draw_corner_hint"):
+                     "_draw_selection_picker", "_draw_file_browser"):
             monkeypatch.setattr(v, name, lambda *_a, n=name: calls.append(n))
         setattr(v, mode_attr, mode_value)
         v._draw_active_overlay()
-        assert calls != ["_draw_corner_hint"]
-        assert "_draw_corner_hint" not in calls
+        assert len(calls) == 1
     finally:
         os.close(fd)
 
@@ -3245,11 +3190,15 @@ def test_viewer_list_legend_renders_key_caps(tmp_path):
             assert cap in _visible(below)
         # ]/[ are the global roll keys; the legend must not advertise them
         # as the strip's next/prev any more (VIM-9). 'space'/'mark' are gone
-        # with the mark concept: overlay membership is opt+click only. 'z'
-        # and 1-9 are global keys (camera reset, representation) that the
-        # strip must not shadow, so it must not advertise them either.
+        # with the mark concept: overlay membership is opt+click only.
+        #
+        # 'z' IS advertised now, in the control-hint rows that moved here out
+        # of the viewport corner. That is a display change only -- the strip's
+        # keymap still refuses to claim it (see
+        # test_viewer_list_focused_z_still_resets_the_camera), which is the
+        # part that would actually break the global camera binding.
         for gone in (" ] ", " [ ", " space ", "mark", "solo", "hide",
-                     " z ", " h ", " 1 ", " 9 ", "jump to"):
+                     " h ", " 1 ", " 9 ", "jump to"):
             assert gone not in _visible(below)
     finally:
         os.close(fd)
@@ -3529,13 +3478,16 @@ def test_viewer_list_focused_space_no_longer_changes_overlay_membership(tmp_path
 
 
 def test_viewer_list_legend_rows_match_the_reserved_footer(tmp_path):
-    """Footer reservation equals separator + all legend/hint rows."""
-    from vimol.viewer import _LIST_ROWS_BELOW
+    """Footer reservation equals separator + all legend/hint rows. Derived,
+    not typed: the control hints joining the legend had to grow the reserved
+    height with them, or the panel overruns the rows it budgeted for."""
+    from vimol.viewer import _LEGEND_HINT_LINES, _LIST_ROWS_BELOW
 
     v, fd = _multi_viewer(tmp_path)
     try:
-        assert len(v._list_legend()) == 3
-        assert _LIST_ROWS_BELOW == 1 + len(v._list_legend())
+        legend = v._list_legend()
+        assert len(legend) == 3 + len(_LEGEND_HINT_LINES)
+        assert _LIST_ROWS_BELOW == 1 + len(legend)
     finally:
         os.close(fd)
 

@@ -158,26 +158,34 @@ class _ClassifyColumn:
     def header(self) -> str:
         return f"CT#{self.classify_id}"
 
+# Control hints the legend carries (design 2026-08-06): the handful of
+# bindings a first-time user reaches for before thinking to press '?'.
+# These hung in the render viewport's bottom-left corner until they read as
+# orphaned -- a floating block with nothing around it -- and now ride in the
+# strip's legend, where every other "how to drive this" line already lives.
+# Labels are kept short enough to fit the NARROWEST strip, the same contract
+# the rest of the legend is written to (see _list_legend).
+_LEGEND_HINT_KEY_W = 5
+_LEGEND_HINT_LINES = [
+    f"{'z':<{_LEGEND_HINT_KEY_W}}center",
+    f"{'r':<{_LEGEND_HINT_KEY_W}}align",
+    f"{'1-6':<{_LEGEND_HINT_KEY_W}}styles",
+]
+
 # Structure-list strip layout (design §4.1) -- colors live in theme.py now.
 # Strip rows spent on chrome rather than entries: the header above, and the
-# separator plus footer lines below. _list_capacity() derives what fits from
+# separator plus legend lines below. _list_capacity() derives what fits from
 # these, and _draw_list lays the panel out to match.
 _LIST_ROWS_ABOVE = 2                # header + a blank row
-_LIST_ROWS_BELOW = 4                # separator + the three legend/hint lines
+# separator + n/p + ? + Shft+S, then the control hints above. Derived rather
+# than typed so moving a line in or out of the legend cannot silently leave
+# the reserved height behind and overrun the panel.
+_LIST_ROWS_BELOW = 1 + 3 + len(_LEGEND_HINT_LINES)
 _LIST_WHEEL_STEP = 3                # display rows per mouse-wheel notch
 
 _HELP_TITLE = " vimol — terminal molecular viewer "
 _HELP_KEY_W = 18        # 'key' plus its dot leader, before the value's space
 _HELP_COL_W = 36        # one whole key/value column, left column to right
-
-# Persistent bottom-left control hint (unlike the '?' panel above, this one
-# is never toggled -- drawn every frame the same way the status bar is).
-_CORNER_HINT_KEY_W = 5
-_CORNER_HINT_LINES = [
-    f"{'z':<{_CORNER_HINT_KEY_W}}center",
-    f"{'r':<{_CORNER_HINT_KEY_W}}align",
-    f"{'1-6':<{_CORNER_HINT_KEY_W}}display modes",
-]
 
 
 def _kv(key: str, value: str) -> str:
@@ -401,7 +409,6 @@ class Viewer:
         # whether the corner hint currently owns its cells (see
         # _draw_active_overlay): drives the one-shot erase when an overlay
         # takes the screen, so the erase is not rewritten every frame.
-        self._corner_hint_drawn = False
         # modal state: "normal" | "save_input" | "save_confirm" |
         # "quit_confirm" | "periodic_table" | "geometry_picker" |
         # "selection_picker"
@@ -1412,6 +1419,7 @@ class Viewer:
             [(" ", ""), cap("n"), cap("p"), (" next/prev", muted)],
             [(" ", ""), cap("?"), (" all keys", muted)],
             [(" Shft+S to ", muted), ("select", select_style)],
+            *[[(" " + line, muted)] for line in _LEGEND_HINT_LINES],
         ]
 
     def _draw_copy_controls(self) -> bytes:
@@ -1790,7 +1798,11 @@ class Viewer:
         put(row0, self._list_line([(" ", ""), (rule, self._sgr_fg(self.theme.list_rule_fg))], total_w))
         legend = self._list_legend()
         for k, segs in enumerate(legend, start=1):
-            if put(row0 + k, self._list_line(segs, total_w)) and k == len(legend):
+            # Found by its content, not by position: the select line stopped
+            # being the legend's last one when the control hints joined it,
+            # and a positional test would have silently pinned the span to
+            # whatever ended up there instead.
+            if put(row0 + k, self._list_line(segs, total_w)) and segs[-1][0] == "select":
                 # Exact span of the visibly button-like word itself.
                 word_start = len(" Shft+S to ")
                 self._select_hint_span = (row0 + k, word_start,
@@ -2213,75 +2225,17 @@ class Viewer:
         kitty.write_bytes(bytes(out), self.fd_out)
         return bytes(out)
 
-    def _corner_hint_geometry(self) -> Tuple[int, int, int, int]:
-        """(top, left, width, height) of the persistent bottom-left control
-        hint, 0-based cell coords -- anchored to the render viewport (right
-        of the structure list, never over it), stacked directly above the
-        status bar.
-
-        Height 0 means "does not fit": unlike the help panel, which admits
-        clipping with a '─ more ─' foot, a clipped hint would just read as
-        noise ('z    cent', or a lone 'z'), so :meth:`_draw_corner_hint`
-        draws nothing rather than a stub.
-        """
-        lines = _CORNER_HINT_LINES
-        left = self._list_w + self._measure_w
-        width = max(len(l) for l in lines)
-        height = len(lines)
-        if width > self._cols - left or height > self._rows - 1:
-            return (0, left, 0, 0)
-        top = (self._rows - 1) - height
-        return (top, left, width, height)
-
-    def _draw_corner_hint(self) -> bytes:
-        top, left, width, height = self._corner_hint_geometry()
-        bg = self._sgr_bg(self.theme.help_bg)
-        fg = self._sgr_fg(self.theme.list_muted_fg)
-        out = bytearray()
-        for k in range(height):
-            row = _CORNER_HINT_LINES[k].ljust(width)
-            out.extend(b"\x1b[%d;%dH" % (top + k + 1, left + 1))
-            out.extend(f"{bg}{fg}{row}\x1b[0m".encode("utf-8", "replace"))
-        if out:
-            kitty.write_bytes(bytes(out), self.fd_out)
-        return bytes(out)
-
-    def _erase_corner_hint(self) -> bytes:
-        """Blank the cells the corner hint last painted.
-
-        Column-scoped rather than whole-row (unlike :meth:`_erase_rows`):
-        _draw_list paints the structure strip earlier in the SAME frame, so
-        wiping these rows end-to-end would blank the strip until the next
-        one. Reset to the default background, which the negatively
-        z-indexed image shows through again.
-        """
-        top, left, width, height = self._corner_hint_geometry()
-        out = bytearray()
-        for k in range(height):
-            out += b"\x1b[%d;%dH\x1b[0m" % (top + k + 1, left + 1)
-            out += b" " * width
-        if out:
-            kitty.write_bytes(bytes(out), self.fd_out)
-        return bytes(out)
-
     def _draw_active_overlay(self) -> None:
         """Draw whichever single overlay currently owns the screen -- the
-        '?' help panel, a modal picker, or (when none of those claim it)
-        the persistent bottom-left control hint.
+        '?' help panel or a modal picker -- and nothing when none of them
+        claims it.
 
-        The hint is the only one drawn unconditionally, so it is also the
-        only one needing an explicit teardown: its opaque cells are not
-        repainted by anything else, and a panel that does not happen to
-        cover them would otherwise leave it stranded on screen.
+        There is no teardown to do here any more: every overlay below is
+        opened and closed by an explicit mode change, and the control hint
+        that once drew unconditionally (and so needed erasing whenever a
+        panel failed to cover it) now lives in the structure strip's
+        legend, which _draw_list repaints every frame.
         """
-        if self._show_help or self._mode in (
-                "periodic_table", "geometry_picker", "selection_picker",
-                "file_browser"):
-            if self._corner_hint_drawn:
-                self._erase_corner_hint()
-                self._corner_hint_drawn = False
-        else:
-            self._corner_hint_drawn = True
         if self._show_help:
             self._draw_help()
         elif self._mode == "periodic_table":
@@ -2292,8 +2246,6 @@ class Viewer:
             self._draw_selection_picker()
         elif self._mode == "file_browser":
             self._draw_file_browser()
-        else:
-            self._draw_corner_hint()
 
     # -- periodic-table picker ---------------------------------------------
     def _pt_geometry(self) -> Tuple[int, int, int, int]:
