@@ -16,7 +16,10 @@ from typing import List, Optional, Sequence, Tuple
 
 from .editor import measure_value
 from .molecule import Molecule
-from .select import peptide_motifs
+# The private variant: classification needs the bond graph alongside the
+# runs to notice a cyclic backbone's ring-closing peptide bond, which the
+# public runs-only view cannot express.
+from .select import _peptide_motifs
 
 # |omega| below this is cis, at or above it is trans -- the standard
 # literature convention, and a strict binary split with no third bucket.
@@ -102,21 +105,34 @@ def boltzmann_breakdown(classifications: Sequence[str],
 def classify_cis_trans(molecule: Molecule) -> Optional[str]:
     """One ``c``/``t`` character per peptide bond, chain by chain.
 
-    A chain of N residues yields N-1 characters, one per Cα(i)-C(i)-N(i+1)
-    junction. Multiple chains (a real chain break, not just a gap in the
-    file) join with ``/``, in the order :func:`peptide_motifs` returns them.
-    A chain of a single residue has no peptide bond to classify and is
-    dropped; ``None`` means nothing in the molecule survived that filter.
+    A linear chain of N residues yields N-1 characters, one per
+    Cα(i)-C(i)-N(i+1) junction; a *cyclic* chain yields N, the extra one
+    for the ring-closing bond back from the last residue's carbonyl to the
+    first residue's nitrogen -- omitting it would silently merge cyclic
+    conformers that differ only in that omega. Multiple chains (a real
+    chain break, not just a gap in the file) join with ``/``, in the order
+    the motif walk returns them. A chain of a single residue has no
+    peptide bond to classify and is dropped; ``None`` means nothing in the
+    molecule survived that filter.
     """
+    runs, neighbors, _symbols = _peptide_motifs(molecule)
     chains = []
-    for run in peptide_motifs(molecule):
+
+    def omega_char(ca_i: int, c_i: int, n_j: int, ca_j: int) -> str:
+        omega = measure_value(molecule, (ca_i, c_i, n_j, ca_j))
+        return ("c" if omega is not None and abs(omega) < _CIS_MAX_ABS_OMEGA
+                else "t")
+
+    for run in runs:
         if len(run) < 2:
             continue
-        chars = []
-        for (_n_i, ca_i, c_i, _o_i), (n_j, ca_j, _c_j, _o_j) in zip(run, run[1:]):
-            omega = measure_value(molecule, (ca_i, c_i, n_j, ca_j))
-            chars.append("c" if omega is not None and abs(omega) < _CIS_MAX_ABS_OMEGA
-                         else "t")
+        chars = [omega_char(ca_i, c_i, n_j, ca_j)
+                 for (_n_i, ca_i, c_i, _o_i), (n_j, ca_j, _c_j, _o_j)
+                 in zip(run, run[1:])]
+        first_n, first_ca = run[0][0], run[0][1]
+        last_ca, last_c = run[-1][1], run[-1][2]
+        if first_n in neighbors[last_c]:
+            chars.append(omega_char(last_ca, last_c, first_n, first_ca))
         chains.append("".join(chars))
     if not chains:
         return None

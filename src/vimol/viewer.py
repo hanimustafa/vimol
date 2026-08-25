@@ -15,7 +15,7 @@ import re
 import select
 import time
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field as dataclass_field
 from typing import List, Optional, Tuple, Union
 
 from .molecule import Molecule
@@ -148,6 +148,11 @@ class _ClassifyColumn:
     """
     classify_id: int
     values: List[Optional[str]]
+    # Entry revisions at classify time, parallel to ``values`` -- None for
+    # rows appended since. What lets an edit be noticed (design §4.4): a
+    # classification computed from geometry that has since moved must wear
+    # the same '*' the RMSD columns do, not read as current.
+    revisions: List[Optional[int]] = dataclass_field(default_factory=list)
 
     @property
     def header(self) -> str:
@@ -1277,6 +1282,7 @@ class Viewer:
         # half that doesn't apply here.
         for column in self._classify_columns:
             del column.values[first:end]
+            del column.revisions[first:end]
         # A tip left over from a column this removal just dropped would
         # otherwise sit in the status bar until the next mouse move.
         self._subset_hover_tip = ""
@@ -3668,6 +3674,7 @@ class Viewer:
             column.values.extend([None] * added_count)
         for column in self._classify_columns:
             column.values.extend([None] * added_count)
+            column.revisions.extend([None] * added_count)
         self._measure_layout_cache = None
         self._refresh_measure_w()
         self._list_scroll = min(self._list_scroll, self._list_max_scroll())
@@ -4087,10 +4094,32 @@ class Viewer:
             self._classify_columns.append(column)
         column.values = [cistrans.classify_cis_trans(entry.molecule)
                          for entry in sset.entries]
-        self._msg = f"{column.header} classified {len(column.values)} frame(s)"
+        column.revisions = [entry.revision for entry in sset.entries]
+        classified = sum(1 for value in column.values if value is not None)
+        if classified == 0:
+            # "classified 0 frames" would be technically true and completely
+            # misleading -- nothing was found, say that.
+            self._msg = f"{column.header}: no peptide backbone found"
+        elif len(sset.entries) == 1:
+            # A lone structure never gets a measurement table at all
+            # (_measure_layout returns [] below two entries), so the message
+            # is the only place its classification can appear.
+            self._msg = f"{column.header}: {column.values[0]}"
+        else:
+            self._msg = (f"{column.header} classified {classified} of "
+                         f"{len(column.values)} frames")
         self._measure_layout_cache = None
         self._refresh_measure_w()
         return True
+
+    def _classify_column_stale(self, column: _ClassifyColumn) -> bool:
+        """True once any classified entry's geometry moved from under its
+        stored string. A row appended since (revision None) was never
+        classified and cannot be stale -- it already shows the em-dash."""
+        for i, revision in enumerate(column.revisions[:len(self.structures)]):
+            if revision is not None and self.structures[i].revision != revision:
+                return True
+        return False
 
     def _remove_subset_column(self, column_index: int) -> None:
         """Delete one saved subset and disarm it if it was active."""
@@ -4175,7 +4204,12 @@ class Viewer:
             if len(cells) < len(self.structures):
                 cells.extend([None] * (len(self.structures) - len(cells)))
             cells = [c if c is not None else "—" for c in cells]
-            columns.append(("classify", i, f"{column.header} ×", (),
+            # Same '*' stale convention as the RMSD columns (design §4.4):
+            # the strings stay readable -- they were true once -- but an
+            # edited geometry must not read as currently classified.
+            header = column.header + (
+                "*" if self._classify_column_stale(column) else "")
+            columns.append(("classify", i, f"{header} ×", (),
                             False, cells))
         if not columns or len(self.structures) <= 1:
             self._measure_layout_sources = []
@@ -4185,7 +4219,8 @@ class Viewer:
                       tuple(c.values)) for c in self._full_rmsd_columns),
                tuple((c.select_id, c.reference_index, c.indices,
                       tuple(c.values)) for c in self._rmsd_columns),
-               tuple((c.classify_id, tuple(c.values)) for c in self._classify_columns),
+               tuple((c.classify_id, tuple(c.values), tuple(c.revisions))
+                    for c in self._classify_columns),
                list_w, self._cols, self.structures.active_index,
                tuple((id(e.molecule), e.revision) for e in self.structures.entries))
         if self._measure_layout_cache is not None and self._measure_layout_cache[0] == key:

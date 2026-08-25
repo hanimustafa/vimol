@@ -78,6 +78,30 @@ def test_multiple_chains_join_with_slash_in_file_order():
     assert classify_cis_trans(molecule) == "t/c"
 
 
+def test_cyclic_peptide_classifies_the_ring_closing_bond_too():
+    """A cyclic chain of N residues has N peptide bonds, not N-1 -- dropping
+    the ring-closing one would silently merge cyclic conformers that differ
+    only in that omega. Diketopiperazine: a planar cyclic dipeptide whose
+    two amides are both cis (in-plane dihedral of consecutive hexagon
+    vertices is 0°), so the answer is 'cc' -- two characters for two
+    residues, where a linear dipeptide gives one."""
+    import math
+
+    r = 1.45
+    ring = [(r * math.cos(math.radians(a)), r * math.sin(math.radians(a)), 0.0)
+            for a in range(0, 360, 60)]
+    # ring order: N1 CA1 C1 N2 CA2 C2; carbonyl O's radially outward.
+    scale = (r + 1.23) / r
+    o1 = tuple(c * scale for c in ring[2])
+    o2 = tuple(c * scale for c in ring[5])
+    molecule = _mol(
+        ["N", "C", "C", "N", "C", "C", "O", "O"],
+        list(ring) + [o1, o2],
+        [(0, 1, 1), (1, 2, 1), (2, 3, 1), (3, 4, 1), (4, 5, 1), (5, 0, 1),
+         (2, 6, 2), (5, 7, 2)])
+    assert classify_cis_trans(molecule) == "cc"
+
+
 # -- energy parsing (Boltzmann distribution) -----------------------------
 
 @pytest.mark.parametrize("comment,expected", [

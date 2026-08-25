@@ -4033,6 +4033,64 @@ def test_C_key_recomputes_the_same_column_rather_than_duplicating(tmp_path):
         os.close(fd)
 
 
+def test_classify_column_header_marks_itself_stale_after_an_edit(tmp_path):
+    """Same §4.4 convention as the RMSD columns: the strings stay readable
+    (they were true once) but an edited geometry must not read as currently
+    classified. Recomputing with C clears the marker."""
+    from vimol.structures import StructureSet
+    from vimol.viewer import Viewer
+
+    sset = StructureSet()
+    sset.append(_dipeptide_mol(True), label="a.xyz")
+    sset.append(_dipeptide_mol(False), label="b.xyz")
+    fd = os.open(str(tmp_path / "classify-stale.bin"), os.O_WRONLY | os.O_CREAT, 0o644)
+    try:
+        v = Viewer(sset[0].molecule, structures=sset, fd_out=fd)
+        v._cols, v._rows, v._list_w = 200, 30, 40
+        v._finish_classification()
+        assert v._measure_layout(v._list_w)[0][0] == "CT#1 ×"
+
+        entry = v.structures[0]
+        entry.molecule.positions[5][1] *= -1.0     # flip the omega
+        entry.touch()
+        assert v._measure_layout(v._list_w)[0][0] == "CT#1* ×"
+
+        v._finish_classification()
+        assert v._measure_layout(v._list_w)[0][0] == "CT#1 ×"
+    finally:
+        os.close(fd)
+
+
+def test_single_structure_classification_lands_in_the_message(tmp_path):
+    """One loaded structure never gets a measurement table (it needs 2+
+    rows), so the status message is the only place its classification can
+    appear -- and a molecule with no backbone must say so instead of the
+    misleading 'classified 1 frame'."""
+    from vimol.molecule import Molecule
+    from vimol.structures import StructureSet
+    from vimol.viewer import Viewer
+
+    sset = StructureSet()
+    sset.append(_dipeptide_mol(True), label="pep.xyz")
+    fd = os.open(str(tmp_path / "classify-single.bin"), os.O_WRONLY | os.O_CREAT, 0o644)
+    try:
+        v = Viewer(sset[0].molecule, structures=sset, fd_out=fd)
+        v._finish_classification()
+        assert v._msg == "CT#1: t"
+    finally:
+        os.close(fd)
+
+    sset = StructureSet()
+    sset.append(Molecule(symbols=["C"], positions=np.zeros((1, 3))), label="c.xyz")
+    fd = os.open(str(tmp_path / "classify-none.bin"), os.O_WRONLY | os.O_CREAT, 0o644)
+    try:
+        v = Viewer(sset[0].molecule, structures=sset, fd_out=fd)
+        v._finish_classification()
+        assert "no peptide backbone" in v._msg
+    finally:
+        os.close(fd)
+
+
 def test_classify_column_x_click_removes_it(tmp_path):
     from vimol.structures import StructureSet
     from vimol.viewer import Viewer
