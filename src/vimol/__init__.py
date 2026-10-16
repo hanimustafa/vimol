@@ -36,7 +36,7 @@ from . import select
 from .structures import StructureSet, Structure, Transform, AlignmentResult
 from .align import kabsch, superpose, permutation_search, subset_search
 
-__version__ = "0.1.4"
+__version__ = "0.1.5"
 
 __all__ = [
     "Molecule", "VectorField", "Camera", "Renderer", "Style", "Scene", "MoleculeWidget",
