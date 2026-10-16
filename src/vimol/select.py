@@ -169,7 +169,7 @@ def peptide_motifs(molecule: Molecule) -> List[List[Tuple[int, int, int, Optiona
 
 def _topology_backbone(molecule: Molecule, include_beta_carbon: bool) -> np.ndarray:
     """Infer N-Cα-C(-O) motifs from elements and connectivity in O(N+E)."""
-    runs, neighbors, symbols = _peptide_motifs(molecule)
+    runs, neighbors, symbols, _carbonyls = _peptide_motifs(molecule)
     selected = set()
     for run in runs:
         for nitrogen, alpha, carbonyl, _oxygen in run:
@@ -194,7 +194,7 @@ def _peptide_motifs(molecule: Molecule):
     """(runs, neighbors, symbols) -- the shared half of both callers' work."""
     n = molecule.n_atoms
     if n < 4:
-        return [], [], molecule.symbols
+        return [], [], molecule.symbols, {}
     bonds = molecule.bonds or perceive_bonds(molecule)
     neighbors = [[] for _ in range(n)]
     bond_orders = {}
@@ -219,12 +219,19 @@ def _peptide_motifs(molecule: Molecule):
         return out
 
     motifs = []
+    # Every carbonyl carbon in the molecule, collected on the way past at no
+    # extra cost. Callers that need to recognize an amide (cistrans, for a
+    # ring's side-chain lactam) must use THIS rule rather than rolling their
+    # own: "terminal oxygen" alone also matches a hydroxyl, which is the
+    # hydrogen-free threonine trap carbonyl_oxygens exists to avoid.
+    carbonyls = {}
     for carbonyl, symbol in enumerate(symbols):
         if symbol != "C":
             continue
         oxygens = carbonyl_oxygens(carbonyl)
         if not oxygens:
             continue
+        carbonyls[carbonyl] = oxygens
         # The Cα is the carbonyl carbon's carbon neighbor that itself touches
         # nitrogen. This tiny condition rejects common side-chain amides:
         # their adjacent CB/CD carbon is not N-bound.
@@ -287,7 +294,7 @@ def _peptide_motifs(molecule: Molecule):
             at = successor.get(at)
         if run:
             runs.append(run)
-    return runs, neighbors, symbols
+    return runs, neighbors, symbols, carbonyls
 
 
 def peptide_backbone(molecule: Molecule, include_beta_carbon: bool = False) -> np.ndarray:

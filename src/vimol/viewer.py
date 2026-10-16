@@ -4007,7 +4007,7 @@ class Viewer:
                 "|ω|<90° = cis · chains joined with /")
         ring = cistrans.macrocycle_size(self.structures.active.molecule)
         if ring:
-            base += f" · ring only ({ring}-membered macrocycle)"
+            base += f" · ring only (macrocycle, {ring} ring atoms)"
         energies = [cistrans.parse_energy(e.molecule.name)
                    for e in self.structures.entries]
         missing = sum(1 for e in energies if e is None)
@@ -4048,7 +4048,7 @@ class Viewer:
         # SHORTER than the residue count would suggest. Say so, or the
         # missing characters read as a bug rather than as the point.
         ring = cistrans.macrocycle_size(sset.active.molecule)
-        ring_note = f" · ring only ({ring}-membered macrocycle)" if ring else ""
+        ring_note = f" · ring only (macrocycle, {ring} ring atoms)" if ring else ""
         if classified == 0:
             # "classified 0 frames" would be technically true and completely
             # misleading -- nothing was found, say that.

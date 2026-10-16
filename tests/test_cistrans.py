@@ -230,3 +230,52 @@ def test_boltzmann_breakdown_drops_populations_under_one_percent():
 
 def test_boltzmann_breakdown_empty_input_returns_empty():
     assert boltzmann_breakdown([], []) == []
+
+
+def _chain(n_res, disulfide=None):
+    """Extended chain of *n_res* residues, optionally with an explicit S-S
+    between the Cys side chains of two of them."""
+    symbols, positions, bonds = [], [], []
+
+    def add(symbol, point):
+        symbols.append(symbol)
+        positions.append(list(point))
+        return len(symbols) - 1
+
+    previous_c, thiols = None, {}
+    for r in range(n_res):
+        x = 3.6 * r
+        nitrogen = add("N", [x, 0.0, 0.0])
+        alpha = add("C", [x + 1.45, 0.0, 0.0])
+        carbon = add("C", [x + 2.2, 1.2, 0.0])
+        oxygen = add("O", [x + 1.8, 2.3, 0.0])
+        bonds += [(carbon, oxygen, 2), (nitrogen, alpha, 1), (alpha, carbon, 1)]
+        if previous_c is not None:
+            bonds.append((previous_c, nitrogen, 1))
+        previous_c = carbon
+        if disulfide and r in disulfide:
+            beta = add("C", [x + 1.9, -1.3, 0.3])
+            sulfur = add("S", [x + 1.4, -2.6, 1.4])
+            bonds += [(alpha, beta, 1), (beta, sulfur, 1)]
+            thiols[r] = sulfur
+    if disulfide:
+        bonds.append((thiols[disulfide[0]], thiols[disulfide[1]], 1))
+    return _mol(symbols, positions, bonds)
+
+
+def test_a_disulfide_loop_currently_counts_as_a_macrocycle():
+    """OPEN QUESTION, pinned here because no demo file has a cysteine.
+
+    A disulfide closes a ring like any other bond, so a Cys-Cys loop of 12+
+    atoms puts the molecule on the macrocycle path and the amides OUTSIDE
+    the loop stop being reported. For oxytocin or octreotide that is right.
+    For anything protein-sized it is not -- a chemist calls a disulfide-
+    bonded protein linear. Whichever way this should go, it must be a
+    decision rather than a side effect, so the current behaviour is
+    asserted rather than left invisible."""
+    assert classify_cis_trans(_chain(6)) == "ttttt"
+    assert macrocycle_size(_chain(6)) is None
+
+    looped = _chain(6, disulfide=(1, 4))
+    assert macrocycle_size(looped) == 14
+    assert classify_cis_trans(looped) == "ttt"     # the outer two are dropped

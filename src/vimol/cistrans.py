@@ -111,7 +111,7 @@ def boltzmann_breakdown(classifications: Sequence[str],
     return breakdown
 
 
-def _amide_ring_systems(molecule: Molecule, neighbors, symbols):
+def _amide_ring_systems(molecule: Molecule, neighbors, symbols, carbonyls):
     """Macrocyclic ring systems, each with the amide C-N bonds inside it.
 
     Returns ``[(ring_atoms, [(carbonyl_C, amide_N), ...]), ...]``, only for
@@ -131,12 +131,10 @@ def _amide_ring_systems(molecule: Molecule, neighbors, symbols):
         inside = set(ring)
         amides = []
         for carbon in ring:
-            if symbols[carbon] != "C":
-                continue
-            # A carbonyl: a terminal (heavy-degree-one) oxygen neighbour.
-            if not any(symbols[o] == "O"
-                       and sum(symbols[k] != "H" for k in neighbors[o]) == 1
-                       for o in neighbors[carbon]):
+            # The motif walk's own carbonyl verdict, not a second opinion:
+            # a rule of "terminal oxygen" would also accept a hydroxyl and
+            # read hydrogen-free threonine's C-OH as an amide.
+            if carbon not in carbonyls:
                 continue
             amides.extend((carbon, n) for n in neighbors[carbon]
                           if symbols[n] == "N" and n in inside)
@@ -154,6 +152,12 @@ def _ring_omega_atoms(carbon: int, nitrogen: int, ring, neighbors):
     c and t on exactly the residue whose cis state people care about. Those
     bonds are motif pairs anyway, and are classified as such before this is
     ever reached.
+
+    KNOWN GAP: refusing drops that amide from the string entirely, which is
+    the same silent class-merge that including the lactam exists to
+    prevent. Reaching it needs a non-motif amide sitting at a ring fusion
+    point, which nothing seen so far does -- but a third state would be
+    honester than omission if something ever gets there.
     """
     carbon_side = [x for x in neighbors[carbon] if x in ring and x != nitrogen]
     nitrogen_side = [x for x in neighbors[nitrogen] if x in ring and x != carbon]
@@ -184,14 +188,14 @@ def classify_cis_trans(molecule: Molecule) -> Optional[str]:
     that no backbone walk passes through -- that bond closes the ring, and
     dropping it would merge conformers differing only there.
     """
-    runs, neighbors, symbols = _peptide_motifs(molecule)
+    runs, neighbors, symbols, carbonyls = _peptide_motifs(molecule)
 
     def omega_char(ca_i: int, c_i: int, n_j: int, ca_j: int) -> str:
         omega = measure_value(molecule, (ca_i, c_i, n_j, ca_j))
         return ("c" if omega is not None and abs(omega) < _CIS_MAX_ABS_OMEGA
                 else "t")
 
-    macrocycles = _amide_ring_systems(molecule, neighbors, symbols)
+    macrocycles = _amide_ring_systems(molecule, neighbors, symbols, carbonyls)
     if macrocycles:
         chains = []
         for ring, amides in macrocycles:
@@ -243,11 +247,18 @@ def classify_cis_trans(molecule: Molecule) -> Optional[str]:
 def macrocycle_size(molecule: Molecule) -> Optional[int]:
     """Atom count of the macrocycle a classification is restricted to, if
     any -- what the viewer tells the user so a string that got shorter does
-    not read as a regression."""
-    runs, neighbors, symbols = _peptide_motifs(molecule)
+    not read as a regression.
+
+    This counts the fused ring SYSTEM, not a single cycle: a proline in the
+    ring shares its N-Cα bond with the pyrrolidine, so the two fuse and the
+    count runs three past the macrocycle's own size. Hence the viewer says
+    "N ring atoms" and not "N-membered", which would be a claim about a
+    cycle and would be wrong exactly there.
+    """
+    runs, neighbors, symbols, carbonyls = _peptide_motifs(molecule)
     if not runs:
         return None
-    systems = _amide_ring_systems(molecule, neighbors, symbols)
+    systems = _amide_ring_systems(molecule, neighbors, symbols, carbonyls)
     return max((len(ring) for ring, _amides in systems), default=None)
 
 
