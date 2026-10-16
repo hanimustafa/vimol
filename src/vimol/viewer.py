@@ -4005,6 +4005,9 @@ class Viewer:
         change as files are added or removed."""
         base = ("cis/trans per peptide bond · ω=Cα-C-N-Cα, "
                 "|ω|<90° = cis · chains joined with /")
+        ring = cistrans.macrocycle_size(self.structures.active.molecule)
+        if ring:
+            base += f" · ring only ({ring}-membered macrocycle)"
         energies = [cistrans.parse_energy(e.molecule.name)
                    for e in self.structures.entries]
         missing = sum(1 for e in energies if e is None)
@@ -4041,6 +4044,11 @@ class Viewer:
                          for entry in sset.entries]
         column.revisions = [entry.revision for entry in sset.entries]
         classified = sum(1 for value in column.values if value is not None)
+        # A macrocycle is classified on its ring alone, so its string is
+        # SHORTER than the residue count would suggest. Say so, or the
+        # missing characters read as a bug rather than as the point.
+        ring = cistrans.macrocycle_size(sset.active.molecule)
+        ring_note = f" · ring only ({ring}-membered macrocycle)" if ring else ""
         if classified == 0:
             # "classified 0 frames" would be technically true and completely
             # misleading -- nothing was found, say that.
@@ -4049,10 +4057,10 @@ class Viewer:
             # A lone structure never gets a measurement table at all
             # (_measure_layout returns [] below two entries), so the message
             # is the only place its classification can appear.
-            self._msg = f"{column.header}: {column.values[0]}"
+            self._msg = f"{column.header}: {column.values[0]}{ring_note}"
         else:
             self._msg = (f"{column.header} classified {classified} of "
-                         f"{len(column.values)} frames")
+                         f"{len(column.values)} frames{ring_note}")
         self._measure_layout_cache = None
         self._refresh_measure_w()
         return True

@@ -25,27 +25,98 @@ def heavy_atoms(molecule: Molecule) -> np.ndarray:
     )
 
 
-def largest_ring_system(molecule: Molecule) -> np.ndarray:
-    """Return the largest fused ring system in the heavy-atom bond graph.
+def bridge_edges(adjacency) -> set:
+    """Every edge whose removal would disconnect the graph (Tarjan lowlink).
 
-    An atom lies on at least one cycle exactly when it survives the graph's
-    2-core, so repeatedly stripping terminal atoms leaves the cyclic part and
-    nothing else; the largest connected component of that core is the answer.
-    Both passes are O(N+E).
+    ``adjacency[i]`` is any iterable of *i*'s neighbours. Edges come back
+    normalized to ``(low, high)``. The bridge set is a property of the graph
+    alone, so it does not depend on the file's atom order -- which is what
+    makes the ring systems built from it well-defined.
 
-    A depth-first cycle basis would be just as cheap but is not a well-defined
-    answer: which fundamental cycles it finds depends on the file's atom
-    order, so the same molecule written twice can yield different subsets.
-    The 2-core does not, and it keeps fused systems (naphthalene, steroids,
-    porphyrins) whole -- which is what a rigid-core RMSD subset wants anyway.
+    Iterative on purpose: the recursive form is shorter but blows the
+    interpreter's stack on a few-thousand-atom protein, and the selection
+    presets run on proteins.
+    """
+    n = len(adjacency)
+    discovered = [-1] * n
+    low = [0] * n
+    bridges = set()
+    clock = 0
+    for root in range(n):
+        if discovered[root] != -1:
+            continue
+        discovered[root] = low[root] = clock
+        clock += 1
+        stack = [(root, -1, iter(adjacency[root]))]
+        while stack:
+            atom, parent, pending = stack[-1]
+            for other in pending:
+                if other == parent:
+                    continue        # the edge we arrived by, not a back edge
+                if discovered[other] == -1:
+                    discovered[other] = low[other] = clock
+                    clock += 1
+                    stack.append((other, atom, iter(adjacency[other])))
+                    break           # descend; this iterator resumes later
+                low[atom] = min(low[atom], discovered[other])
+            else:
+                stack.pop()
+                if stack:
+                    up = stack[-1][0]
+                    low[up] = min(low[up], low[atom])
+                    # Nothing under `atom` reaches `up` or higher, so the
+                    # only way back out is the edge itself.
+                    if low[atom] > discovered[up]:
+                        bridges.add((min(up, atom), max(up, atom)))
+    return bridges
+
+
+def ring_systems(adjacency) -> List[Tuple[int, ...]]:
+    """Fused ring systems in ``adjacency``, each a sorted tuple of atoms.
+
+    An edge lies on a cycle exactly when it is NOT a bridge, so deleting
+    the bridges leaves the cyclic part and nothing else; each surviving
+    connected component is one fused ring system. Anything smaller than a
+    three-membered cycle is dropped, which also discards the isolated atoms
+    that bridge deletion leaves behind (every hydrogen among them).
+
+    This replaced a 2-core peel, which was wrong for a reason worth
+    recording: an atom survives the 2-core when it merely has two
+    neighbours, not when it lies on a cycle. A plain chain joining two
+    rings is degree-2 all the way along, so peeling kept it, and the
+    "largest ring system" of a macrocycle with a pendant phenyl came back
+    as both rings PLUS the chain between them.
+    """
+    bridges = bridge_edges(adjacency)
+    n = len(adjacency)
+    seen = [False] * n
+    systems = []
+    for root in range(n):
+        if seen[root]:
+            continue
+        seen[root] = True
+        component = [root]
+        stack = [root]
+        while stack:
+            atom = stack.pop()
+            for other in adjacency[atom]:
+                if seen[other] or (min(atom, other), max(atom, other)) in bridges:
+                    continue
+                seen[other] = True
+                component.append(other)
+                stack.append(other)
+        if len(component) >= 3:
+            systems.append(tuple(sorted(component)))
+    return systems
+
+
+def heavy_adjacency(molecule: Molecule) -> List[set]:
+    """Neighbour sets over heavy atoms only, hydrogens dropped.
 
     Explicit bonds are preferred; unnamed formats fall back to the same
     spatially hashed bond perception used by the viewer.
     """
     n = molecule.n_atoms
-    if n < 3:
-        return np.empty(0, dtype=np.int64)
-
     bonds = molecule.bonds or perceive_bonds(molecule)
     adjacency = [set() for _ in range(n)]
     symbols = molecule.symbols
@@ -57,46 +128,25 @@ def largest_ring_system(molecule: Molecule) -> np.ndarray:
             continue
         adjacency[i].add(j)
         adjacency[j].add(i)
+    return adjacency
 
-    # Peel to the 2-core. Dropping a terminal atom can strand its neighbor,
-    # so the walk continues until nothing is left below degree two.
-    degree = np.fromiter((len(row) for row in adjacency), dtype=np.int64, count=n)
-    alive = degree > 0
-    pending = [i for i in range(n) if alive[i] and degree[i] < 2]
-    while pending:
-        atom = pending.pop()
-        if not alive[atom]:
-            continue
-        alive[atom] = False
-        for other in adjacency[atom]:
-            if alive[other]:
-                degree[other] -= 1
-                if degree[other] < 2:
-                    pending.append(other)
 
-    # Every remaining component is a ring or a fused ring system; the smallest
-    # possible one is a three-membered cycle.
-    components = []
-    seen = np.zeros(n, dtype=np.bool_)
-    for root in range(n):
-        if not alive[root] or seen[root]:
-            continue
-        seen[root] = True
-        component = [root]
-        stack = [root]
-        while stack:
-            atom = stack.pop()
-            for other in adjacency[atom]:
-                if alive[other] and not seen[other]:
-                    seen[other] = True
-                    component.append(other)
-                    stack.append(other)
-        components.append(tuple(sorted(component)))
+def largest_ring_system(molecule: Molecule) -> np.ndarray:
+    """Return the largest fused ring system in the heavy-atom bond graph.
 
-    if not components:
+    Fused systems (naphthalene, steroids, porphyrins) stay whole, because
+    the bonds they share are on cycles and so are never bridges -- which is
+    what a rigid-core RMSD subset wants. Systems merely joined by a chain
+    or a single bond (biphenyl, a macrocycle with a pendant aryl) are
+    separate, and only the larger one comes back. See :func:`ring_systems`.
+    """
+    if molecule.n_atoms < 3:
+        return np.empty(0, dtype=np.int64)
+    systems = ring_systems(heavy_adjacency(molecule))
+    if not systems:
         return np.empty(0, dtype=np.int64)
     # Stable tie-break: the earliest system in atom/file order wins.
-    chosen = min(components, key=lambda system: (-len(system), system))
+    chosen = min(systems, key=lambda system: (-len(system), system))
     return np.asarray(chosen, dtype=np.int64)
 
 
@@ -264,4 +314,5 @@ def peptide_backbone(molecule: Molecule, include_beta_carbon: bool = False) -> n
 
 
 __all__ = ["heavy_atoms", "largest_ring_system", "peptide_backbone",
+           "ring_systems", "bridge_edges", "heavy_adjacency",
            "peptide_motifs"]

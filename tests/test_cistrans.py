@@ -3,7 +3,8 @@ import os
 import numpy as np
 import pytest
 
-from vimol.cistrans import boltzmann_breakdown, classify_cis_trans, parse_energy
+from vimol.cistrans import (boltzmann_breakdown, classify_cis_trans,
+                            macrocycle_size, parse_energy)
 from vimol.molecule import Molecule
 from vimol.parsers import xyz
 
@@ -36,6 +37,87 @@ def _dipeptide(ca5_pos, offset=0.0):
     return _mol(["N", "C", "C", "O", "N", "C", "C", "O"], positions, bonds)
 
 
+def _lactam_macrocycle(flip_lactam=False, with_tail=False):
+    """A polymyxin-shaped macrocycle: a 12-membered ring of three residues
+    head-to-tail, closed by a side-chain lactam rather than by a peptide
+    bond, optionally carrying an exocyclic two-residue tail.
+
+    Ring atoms 0-11 are CA1 C2 N3 CA4 C5 N6 CA7 C8 N12 X11 X10 X9. Two of
+    its three amides (C2-N3, C5-N6) are ordinary motif pairs; the third
+    (C8-N12) is the lactam, which no backbone walk passes through.
+    ``flip_lactam`` reflects atom 9 across the C8-N12 axis, which turns
+    that one omega from 0 to 180 and NOTHING else -- the other two omegas
+    do not involve atom 9 -- so the lactam's character is identifiable in
+    the result.
+    """
+    import math
+
+    symbols, positions, bonds = [], [], []
+
+    def add(symbol, point):
+        symbols.append(symbol)
+        positions.append(list(point))
+        return len(symbols) - 1
+
+    radius = 3.4
+    sequence = ["C", "C", "N", "C", "C", "N", "C", "C", "N", "C", "C", "C"]
+    ring = [add(s, [radius * math.cos(2 * math.pi * k / 12),
+                    radius * math.sin(2 * math.pi * k / 12), 0.0])
+            for k, s in enumerate(sequence)]
+    if flip_lactam:
+        anchor = np.array(positions[ring[7]])
+        axis = np.array(positions[ring[8]]) - anchor
+        axis = axis / np.linalg.norm(axis)
+        point = np.array(positions[ring[9]])
+        positions[ring[9]] = list(
+            2 * (anchor + axis * float(np.dot(point - anchor, axis))) - point)
+    for k in range(12):
+        bonds.append((ring[k], ring[(k + 1) % 12], 1))
+    for carbonyl in (1, 4, 7):
+        bonds.append((ring[carbonyl],
+                      add("O", np.array(positions[ring[carbonyl]]) * 1.40), 2))
+    n_term = add("N", np.array(positions[ring[0]]) * 1.42)
+    bonds.append((ring[0], n_term, 1))
+    if with_tail:
+        previous = n_term
+        for t in range(2):
+            carbon = add("C", [6.0 + 1.5 * t, 1.2 + 1.5 * t, 0.9])
+            oxygen = add("O", [6.0 + 1.5 * t, 1.2 + 1.5 * t, 2.1])
+            alpha = add("C", [7.2 + 1.5 * t, 1.9 + 1.5 * t, 0.2])
+            nitrogen = add("N", [8.4 + 1.5 * t, 2.6 + 1.5 * t, 0.9])
+            bonds += [(previous, carbon, 1), (carbon, oxygen, 2),
+                      (carbon, alpha, 1), (alpha, nitrogen, 1)]
+            previous = nitrogen
+    return _mol(symbols, positions, bonds)
+
+
+def test_macrocycle_is_classified_on_its_ring_alone():
+    """A cyclic peptide's conformational question is its ring; a pendant
+    tail's omegas are a separate story, and letting them into the same
+    string makes every Boltzmann class a product of the two. Adding a whole
+    two-residue tail must not change the answer by a single character."""
+    bare = classify_cis_trans(_lactam_macrocycle())
+    tailed = classify_cis_trans(_lactam_macrocycle(with_tail=True))
+    assert bare == tailed == "ccc"
+    assert macrocycle_size(_lactam_macrocycle(with_tail=True)) == 12
+
+
+def test_macrocycle_counts_the_side_chain_lactam_too():
+    """The lactam closes the ring but no motif pair describes it, so a
+    motif-only walk would report two amides for a three-amide ring and
+    merge conformers that differ only there. Flipping that one omega has
+    to move exactly the last character."""
+    assert classify_cis_trans(_lactam_macrocycle(flip_lactam=True)) == "cct"
+    assert classify_cis_trans(_lactam_macrocycle(flip_lactam=True,
+                                                 with_tail=True)) == "cct"
+
+
+def test_a_linear_peptide_reports_no_macrocycle():
+    assert macrocycle_size(_dipeptide([1.33, -1.2, 0.0])) is None
+    text = open(os.path.join(_DATA, "trpcage.xyz")).read()
+    assert macrocycle_size(xyz.parse(text)[0]) is None
+
+
 def test_trpcage_demo_is_essentially_all_trans():
     text = open(os.path.join(_DATA, "trpcage.xyz")).read()
     molecule = xyz.parse(text)[0]
@@ -43,6 +125,10 @@ def test_trpcage_demo_is_essentially_all_trans():
     assert result is not None
     assert "/" not in result           # one continuous chain
     assert set(result) == {"t"}
+    # The length matters as much as the letters: a misfire that restricted
+    # this to some small ring (a proline, a Trp indole) would still be
+    # all-trans with no slash, and would still pass the assertions above.
+    assert len(result) == 22           # 23 backbone motifs, 22 peptide bonds
 
 
 def test_single_amino_acid_has_no_peptide_bond_to_classify():

@@ -1092,6 +1092,49 @@ def test_largest_ring_system_strips_substituents_down_to_the_cycle():
                           [0, 1, 2, 3, 4, 5])
 
 
+def test_rings_joined_by_a_chain_are_separate_systems():
+    """The bug a 2-core peel could not see: an atom survives the 2-core when
+    it merely has two neighbours, not when it lies on a cycle, so a plain
+    chain BETWEEN two rings was kept and the "ring system" came back as both
+    rings plus the linker. Here that answered all 15 atoms; only the larger
+    ring is one."""
+    molecule = _mol(["C"] * 15, np.zeros((15, 3)))
+    molecule.bonds = [
+        # six-ring 0-5, chain 5-6-7-8, five-ring 8-12, plus a tail
+        (0, 1, 1), (1, 2, 1), (2, 3, 1), (3, 4, 1), (4, 5, 1), (5, 0, 1),
+        (5, 6, 1), (6, 7, 1), (7, 8, 1),
+        (8, 9, 1), (9, 10, 1), (10, 11, 1), (11, 12, 1), (12, 8, 1),
+        (12, 13, 1), (13, 14, 1),
+    ]
+    systems = vimol.select.ring_systems(vimol.select.heavy_adjacency(molecule))
+    assert sorted(len(s) for s in systems) == [5, 6]
+    assert np.array_equal(vimol.select.largest_ring_system(molecule),
+                          [0, 1, 2, 3, 4, 5])
+
+
+def test_biphenyl_rings_do_not_fuse_across_their_single_bond():
+    """A bond between two rings is a bridge, so the rings stay separate --
+    unlike naphthalene's shared edge, which lies on a cycle."""
+    molecule = _mol(["C"] * 12, np.zeros((12, 3)))
+    molecule.bonds = [(i, (i + 1) % 6, 1) for i in range(6)]
+    molecule.bonds += [(6 + i, 6 + (i + 1) % 6, 1) for i in range(6)]
+    molecule.bonds.append((0, 6, 1))
+    systems = vimol.select.ring_systems(vimol.select.heavy_adjacency(molecule))
+    assert sorted(len(s) for s in systems) == [6, 6]
+    assert np.array_equal(vimol.select.largest_ring_system(molecule),
+                          [0, 1, 2, 3, 4, 5])
+
+
+def test_bridge_detection_survives_a_deep_chain():
+    """Iterative on purpose: a recursive lowlink walk blows the interpreter
+    stack here, and the selection presets run on whole proteins."""
+    n = 5000
+    molecule = _mol(["C"] * n, np.zeros((n, 3)))
+    molecule.bonds = [(i, i + 1, 1) for i in range(n - 1)]
+    molecule.bonds.append((n - 1, 0, 1))      # one huge cycle
+    assert len(vimol.select.largest_ring_system(molecule)) == n
+
+
 def test_largest_ring_system_perceives_bonds_for_unnamed_xyz():
     angles = np.arange(6) * (np.pi / 3.0)
     positions = np.column_stack((1.4 * np.cos(angles),

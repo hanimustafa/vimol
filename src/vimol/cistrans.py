@@ -19,11 +19,20 @@ from .molecule import Molecule
 # The private variant: classification needs the bond graph alongside the
 # runs to notice a cyclic backbone's ring-closing peptide bond, which the
 # public runs-only view cannot express.
-from .select import _peptide_motifs
+from .select import _peptide_motifs, ring_systems
 
 # |omega| below this is cis, at or above it is trans -- the standard
 # literature convention, and a strict binary split with no third bucket.
 _CIS_MAX_ABS_OMEGA = 90.0
+
+# A ring system at least this big, carrying amides, makes the molecule a
+# macrocycle: a cyclic peptide/peptoid, where the ring's own amides are the
+# conformational question and the exocyclic tail is noise. Twelve is the
+# usual line between an ordinary ring and a macrocycle, and it sits well
+# clear of proline's pyrrolidine (5) and of the 6-membered diketopiperazine
+# that a cyclic dipeptide forms -- both of which stay on the linear path,
+# where the head-to-tail closure already handles them.
+_MACROCYCLE_MIN_ATOMS = 12
 
 # Boltzmann population of each classification across a multi-frame file,
 # weighted by the energy in each frame's XYZ comment line. Energies are
@@ -102,6 +111,57 @@ def boltzmann_breakdown(classifications: Sequence[str],
     return breakdown
 
 
+def _amide_ring_systems(molecule: Molecule, neighbors, symbols):
+    """Macrocyclic ring systems, each with the amide C-N bonds inside it.
+
+    Returns ``[(ring_atoms, [(carbonyl_C, amide_N), ...]), ...]``, only for
+    systems of at least :data:`_MACROCYCLE_MIN_ATOMS` atoms that actually
+    carry an amide. The size test alone is not enough: a steroid or a
+    porphyrin is a big ring system with no amide in it, and restricting a
+    peptide's classification to one of those would report nothing at all.
+
+    Built from the ``neighbors`` the motif walk already returned, so a
+    frame is never bond-perceived twice -- this runs over every frame of a
+    multi-thousand-frame ensemble on one keypress.
+    """
+    systems = []
+    for ring in ring_systems(neighbors):
+        if len(ring) < _MACROCYCLE_MIN_ATOMS:
+            continue
+        inside = set(ring)
+        amides = []
+        for carbon in ring:
+            if symbols[carbon] != "C":
+                continue
+            # A carbonyl: a terminal (heavy-degree-one) oxygen neighbour.
+            if not any(symbols[o] == "O"
+                       and sum(symbols[k] != "H" for k in neighbors[o]) == 1
+                       for o in neighbors[carbon]):
+                continue
+            amides.extend((carbon, n) for n in neighbors[carbon]
+                          if symbols[n] == "N" and n in inside)
+        if amides:
+            systems.append((inside, amides))
+    return systems
+
+
+def _ring_omega_atoms(carbon: int, nitrogen: int, ring, neighbors):
+    """The two Cα-side atoms of a ring amide no motif pair describes.
+
+    Each is the bond partner's *other* neighbour inside the ring. Ambiguity
+    is refused rather than guessed: in a proline fused into a macrocycle the
+    nitrogen has two ring neighbours (Cα and Cδ), and picking Cδ would flip
+    c and t on exactly the residue whose cis state people care about. Those
+    bonds are motif pairs anyway, and are classified as such before this is
+    ever reached.
+    """
+    carbon_side = [x for x in neighbors[carbon] if x in ring and x != nitrogen]
+    nitrogen_side = [x for x in neighbors[nitrogen] if x in ring and x != carbon]
+    if len(carbon_side) != 1 or len(nitrogen_side) != 1:
+        return None
+    return carbon_side[0], nitrogen_side[0]
+
+
 def classify_cis_trans(molecule: Molecule) -> Optional[str]:
     """One ``c``/``t`` character per peptide bond, chain by chain.
 
@@ -114,15 +174,56 @@ def classify_cis_trans(molecule: Molecule) -> Optional[str]:
     the motif walk returns them. A chain of a single residue has no
     peptide bond to classify and is dropped; ``None`` means nothing in the
     molecule survived that filter.
+
+    A MACROCYCLE is classified on its ring alone (see
+    :data:`_MACROCYCLE_MIN_ATOMS`). In a cyclic peptide it is the ring's
+    amides that are the conformational question; a pendant tail's omegas
+    are a separate, largely independent story, and letting them into the
+    same string makes every Boltzmann class a product of the two. The ring
+    string covers every amide in the ring, including a side-chain lactam
+    that no backbone walk passes through -- that bond closes the ring, and
+    dropping it would merge conformers differing only there.
     """
-    runs, neighbors, _symbols = _peptide_motifs(molecule)
-    chains = []
+    runs, neighbors, symbols = _peptide_motifs(molecule)
 
     def omega_char(ca_i: int, c_i: int, n_j: int, ca_j: int) -> str:
         omega = measure_value(molecule, (ca_i, c_i, n_j, ca_j))
         return ("c" if omega is not None and abs(omega) < _CIS_MAX_ABS_OMEGA
                 else "t")
 
+    macrocycles = _amide_ring_systems(molecule, neighbors, symbols)
+    if macrocycles:
+        chains = []
+        for ring, amides in macrocycles:
+            # Motif pairs first, in backbone order -- they carry real Cα
+            # atoms, and their order is the one a chemist reads the ring
+            # in. Whatever is left (a lactam) follows by atom index. The
+            # order must come from topology alone: rotating the string to
+            # some "canonical" start chosen by its own c/t values would
+            # collapse cttt and tctt into one Boltzmann class.
+            chars, done = [], set()
+            for run in runs:
+                for (_n_i, ca_i, c_i, _o_i), (n_j, ca_j, _c_j, _o_j) in zip(run, run[1:]):
+                    if (c_i, n_j) in amides and (c_i, n_j) not in done:
+                        done.add((c_i, n_j))
+                        chars.append(omega_char(ca_i, c_i, n_j, ca_j))
+                if len(run) < 2:
+                    continue
+                first_n, first_ca = run[0][0], run[0][1]
+                last_ca, last_c = run[-1][1], run[-1][2]
+                if (last_c, first_n) in amides and (last_c, first_n) not in done:
+                    done.add((last_c, first_n))
+                    chars.append(omega_char(last_ca, last_c, first_n, first_ca))
+            for carbon, nitrogen in sorted(set(amides) - done):
+                ends = _ring_omega_atoms(carbon, nitrogen, ring, neighbors)
+                if ends is not None:
+                    chars.append(omega_char(ends[0], carbon, nitrogen, ends[1]))
+            if chars:
+                chains.append("".join(chars))
+        if chains:
+            return "/".join(chains)
+
+    chains = []
     for run in runs:
         if len(run) < 2:
             continue
@@ -139,4 +240,16 @@ def classify_cis_trans(molecule: Molecule) -> Optional[str]:
     return "/".join(chains)
 
 
-__all__ = ["classify_cis_trans", "parse_energy", "boltzmann_breakdown", "TEMPERATURE_K"]
+def macrocycle_size(molecule: Molecule) -> Optional[int]:
+    """Atom count of the macrocycle a classification is restricted to, if
+    any -- what the viewer tells the user so a string that got shorter does
+    not read as a regression."""
+    runs, neighbors, symbols = _peptide_motifs(molecule)
+    if not runs:
+        return None
+    systems = _amide_ring_systems(molecule, neighbors, symbols)
+    return max((len(ring) for ring, _amides in systems), default=None)
+
+
+__all__ = ["classify_cis_trans", "macrocycle_size", "parse_energy",
+           "boltzmann_breakdown", "TEMPERATURE_K"]
