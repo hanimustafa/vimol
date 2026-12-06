@@ -1445,7 +1445,10 @@ def test_copy_control_is_suppressed_when_the_strip_would_be_overpainted(tmp_path
         os.close(fd)
 
 
-def test_current_xyz_copies_drawn_frames_transformed_with_original_comments(tmp_path):
+def test_current_xyz_copies_only_the_active_structure(tmp_path):
+    """Copy XYZ is the ACTIVE structure alone -- never the tinted overlay
+    companions drawn around it -- with its alignment transform baked in and
+    its original XYZ comment kept."""
     from vimol.parsers import xyz as xyz_parser
     from vimol.structures import Transform
 
@@ -1453,22 +1456,82 @@ def test_current_xyz_copies_drawn_frames_transformed_with_original_comments(tmp_
     try:
         for i, entry in enumerate(v.structures):
             entry.molecule.name = f"original xyz comment {i + 1}"
-            entry.marked = i != 2
-        v.structures.overlay = True
+            entry.marked = True
+        v.structures.overlay = True          # all three drawn...
+        v.structures.set_active(1)           # ...and the second is active
         v.structures[1].transform = Transform(
             translation=np.array([3.0, -2.0, 1.0]))
+        assert len(v.structures.drawn_indices()) == 3
 
-        text = v._current_xyz_text()
-        frames = xyz_parser.parse(text)
-        assert [frame.name for frame in frames] == [
-            "original xyz comment 1", "original xyz comment 2"]
+        frames = xyz_parser.parse(v._current_xyz_text())
+        assert [frame.name for frame in frames] == ["original xyz comment 2"]
         assert np.allclose(frames[0].positions,
-                           v.structures[0].molecule.positions)
-        assert np.allclose(frames[1].positions,
                            v.structures[1].molecule.positions + [3.0, -2.0, 1.0])
-        assert "original xyz comment 3" not in text
     finally:
         os.close(fd)
+
+
+def _frame_image_ids(data: bytes):
+    """(transmitted image ids, deleted image ids) in a stream of frames."""
+    import re
+    sent = [int(m) for m in re.findall(rb"\x1b_Ga=T,[^;]*?\bi=(\d+)", data)]
+    gone = [int(m) for m in re.findall(rb"\x1b_Ga=d,d=I,i=(\d+)", data)]
+    return sent, gone
+
+
+def test_chunked_frames_never_retransmit_the_id_on_screen(tmp_path):
+    """Over a link (t=d, chunked) each frame must go out under a DIFFERENT
+    image id than the one currently displayed, and only then delete the old
+    one. Ghostty >= 1.4 drops an image the moment a transmission reusing its
+    id BEGINS, so replacing in place blanks the molecule for as long as the
+    chunks take to arrive -- a flicker on every frame over SSH."""
+    from vimol.viewer import Viewer
+
+    mol = vimol.load(os.path.join(EX, "methane.xyz"))
+    out = tmp_path / "out.bin"
+    fd = os.open(str(out), os.O_WRONLY | os.O_CREAT, 0o644)
+    try:
+        v = Viewer(mol, fd_out=fd)
+        v._update_geometry()
+        assert v._transmit == "direct"
+        for _ in range(3):
+            v._draw()
+    finally:
+        os.close(fd)
+    data = out.read_bytes()
+    sent, gone = _frame_image_ids(data)
+    assert len(sent) == 3
+    assert sent[0] != sent[1] and sent[1] != sent[2]
+    assert gone == sent[:2]                  # each superseded frame is freed
+    # ...and freed only AFTER its replacement's last chunk has gone out.
+    import re
+    starts = [m.start() for m in re.finditer(rb"\x1b_Ga=T", data)]
+    for k, old in enumerate(sent[:-1]):
+        replacement_done = data.index(b"m=0", starts[k + 1])
+        assert data.index(b"\x1b_Ga=d,d=I,i=%d," % old, starts[k]) > replacement_done
+
+
+def test_shared_memory_frames_keep_replacing_one_id_in_place(tmp_path):
+    """A local terminal gets each frame as ONE escape (t=s), which replaces
+    atomically -- so that path keeps its single id and deletes nothing."""
+    from vimol.viewer import Viewer
+    from vimol import kitty
+
+    mol = vimol.load(os.path.join(EX, "methane.xyz"))
+    out = tmp_path / "out.bin"
+    fd = os.open(str(out), os.O_WRONLY | os.O_CREAT, 0o644)
+    try:
+        v = Viewer(mol, fd_out=fd)
+        v._update_geometry()
+        v._transmit = "shm"
+        for _ in range(3):
+            v._draw()
+    finally:
+        os.close(fd)
+        kitty.shm_cleanup()
+    sent, gone = _frame_image_ids(out.read_bytes())
+    assert len(sent) == 3 and len(set(sent)) == 1
+    assert gone == []
 
 
 def test_viewer_list_groups_a_multi_model_file_under_one_header(tmp_path):

@@ -399,10 +399,14 @@ class Viewer:
         self.decoder = _input.InputDecoder(pixel=False)
         self._max_ss = 2
         self._drawn_ss = None   # supersample of the last frame actually drawn
-        # single per-process image id, replaced in place each frame (this is
-        # flicker-free in kitty and, unlike a double buffer, never lets a
-        # transparent frame ghost the previous one through its cutout).
-        self._img_id = kitty.unique_id_base() + 1
+        # Two per-process image ids and the one currently on screen. A frame
+        # that reaches the terminal as ONE escape (shared memory) replaces
+        # the live id in place: flicker-free, and it never lets a transparent
+        # frame ghost the previous one through its cutout. A chunked frame
+        # must NOT reuse the live id -- see _next_frame_ids.
+        base = kitty.unique_id_base()
+        self._img_ids = (base + 1, base + 2)
+        self._img_live: Optional[int] = None
 
         self._running = False
         self._show_help = False
@@ -818,7 +822,7 @@ class Viewer:
 
     def _exit(self):
         import termios
-        cleanup = kitty.delete_image(self._img_id)
+        cleanup = b"".join(kitty.delete_image(i) for i in self._img_ids)
         # pop our pointer shape iff we pushed one (quit/kill mid-delete or
         # mid-measure must not leave the cursor stuck) -- but never a bare
         # unbalanced pop, which would clobber a shape pushed outside vimol.
@@ -1446,23 +1450,21 @@ class Viewer:
                     and span[1] <= col < span[2])
 
     def _current_xyz_text(self) -> str:
-        """Extended XYZ for exactly the frames currently drawn.
+        """XYZ for the ACTIVE structure alone.
 
-        Alignment transforms are baked into the copied coordinates so a
-        pasted multi-frame XYZ reproduces the view's geometry.  Each source
-        molecule's original XYZ comment remains its frame comment.
+        Never the overlay companions drawn tinted around it: one click, one
+        structure, and it is the one the status bar and list cursor name.
+        Its alignment transform is baked into the coordinates, so the paste
+        sits where the view shows it, and the source molecule's original XYZ
+        comment remains the comment line.
         """
-        chunks = []
-        for i in self.structures.drawn_indices():
-            entry = self.structures[i]
-            source = entry.molecule
-            copied = Molecule(
-                symbols=list(source.symbols),
-                positions=entry.transform.apply(source.positions),
-                name=source.name,
-            )
-            chunks.append(xyz_parser.dumps(copied))
-        return "".join(chunks)
+        entry = self.structures.active
+        source = entry.molecule
+        return xyz_parser.dumps(Molecule(
+            symbols=list(source.symbols),
+            positions=entry.transform.apply(source.positions),
+            name=source.name,
+        ))
 
     def _copy_current_xyz(self) -> None:
         kitty.write_bytes(
@@ -2087,6 +2089,26 @@ class Viewer:
             self._fence_t0 = None
             self._fence_buf = b""
 
+    def _next_frame_ids(self) -> Tuple[int, Optional[int]]:
+        """(id to transmit this frame under, superseded id to delete after).
+
+        Re-sending the id that is on screen is only safe when the frame
+        arrives as a single escape. The protocol lets a terminal drop the old
+        image as soon as a transmission reusing its id BEGINS, and Ghostty
+        >= 1.4 does exactly that -- so a chunked (t=d) frame replaced in
+        place leaves the viewport empty until its last chunk lands, which
+        over SSH is a visible blink on every frame. Chunked frames therefore
+        go out under the OTHER id, on top of the live one, and the live one
+        is deleted only once its replacement is complete.
+        """
+        live = self._img_live
+        if live is None or self._transmit != "direct":
+            self._img_live = live if live is not None else self._img_ids[0]
+            return self._img_live, None
+        a, b = self._img_ids
+        self._img_live = b if live == a else a
+        return self._img_live, live
+
     def _draw(self):
         want_ss = self._target_ss()
         interacting = want_ss == 1
@@ -2109,7 +2131,8 @@ class Viewer:
         frame_start = time.perf_counter()
         img = self.widget.render()
         t_render = time.perf_counter()
-        data = kitty.encode_image(img, image_id=self._img_id, placement_id=self._img_id,
+        img_id, stale_id = self._next_frame_ids()
+        data = kitty.encode_image(img, image_id=img_id, placement_id=img_id,
                                   cols=self._img_cols, rows=self._img_rows, move_cursor=False,
                                   z_index=_IMAGE_Z_INDEX,
                                   # fast, slightly-larger compression while moving;
@@ -2126,6 +2149,8 @@ class Viewer:
         # structure placement is unchanged.
         out += b"\x1b[1;%dH" % (self._list_w + self._measure_w + 1)
         out += data
+        if stale_id is not None:
+            out += kitty.delete_image(stale_id)
         if self._list_w:
             out += self._draw_list()
         out += self._draw_copy_controls()
